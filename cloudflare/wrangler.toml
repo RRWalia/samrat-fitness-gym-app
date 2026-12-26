@@ -1,0 +1,44 @@
+name = "samrat-fitness-gym-app"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Serves the built React/Vite SPA from the SAME origin as /api/*
+# (zero CORS issues, instant edge caching in India, zero cold starts).
+# Build the frontend first: npm run build --prefix ../frontend/web
+[assets]
+directory = "../frontend/web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Managed, durable serverless SQLite database (no persistent disk needed).
+# Replace database_id after running: npx wrangler d1 create samrat-fitness-db
+[[d1_databases]]
+binding = "DB"
+database_name = "samrat-fitness-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Optional: Cloudflare R2 bucket for trainer/add-on images, receipts, and SQLite exports.
+# Uncomment after creating the bucket with: npx wrangler r2 bucket create samrat-gym-assets
+# [[r2_buckets]]
+# binding = "R2_ASSETS"
+# bucket_name = "samrat-gym-assets"
+
+# Daily automated scans (UTC; 00:30 UTC = 06:00 IST, 01:30 UTC = 07:00 IST)
+[triggers]
+crons = ["30 0 * * *", "30 1 * * *"]
+
+[vars]
+NODE_ENV = "production"
+GYM_NAME = "Samrat Fitness King"
+TIMEZONE = "Asia/Kolkata"
+PAYMENT_MODE = "live"
+JWT_TTL_SECONDS = "28800"
+JWT_REMEMBER_TTL_SECONDS = "2592000"
+INITIAL_OWNER_NAME = "Ashish"
+
+# Set secrets via CLI (never commit them here):
+#   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put QR_TOKEN_SECRET
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put INITIAL_OWNER_EMAIL
