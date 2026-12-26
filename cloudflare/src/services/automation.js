@@ -171,11 +171,19 @@ export async function processPaymentVerification(env, { memberId, orderType, ord
       : todayYmd;
     const newExpiryDate = addMonthsYmd(newStartDate, plan.duration_months);
 
-    const msRes = await env.DB.prepare(`
-      INSERT INTO Memberships (member_id, plan_id, start_date, expiry_date, status, renewal_source)
-      VALUES (?, ?, ?, ?, 'Active', 'Online_Renewal')
-    `).bind(memberId, plan.id, newStartDate, newExpiryDate).run();
-    const membershipId = msRes.meta?.last_row_id;
+    // Express wraps the fulfilment writes in db.transaction(); the D1
+    // equivalent is db.batch() (atomic). The new membership is created and the
+    // previous Active membership(s) are expired in one atomic batch so the
+    // member never carries two Active rows (same rule the CSV import applies;
+    // Express instead leaves the old row Active and stacks the new start date).
+    const msRes = await env.DB.batch([
+      env.DB.prepare("UPDATE Memberships SET status = 'Expired' WHERE member_id = ? AND status = 'Active'").bind(memberId),
+      env.DB.prepare(`
+        INSERT INTO Memberships (member_id, plan_id, start_date, expiry_date, status, renewal_source)
+        VALUES (?, ?, ?, ?, 'Active', 'Online_Renewal')
+      `).bind(memberId, plan.id, newStartDate, newExpiryDate)
+    ]);
+    const membershipId = msRes[1].meta?.last_row_id;
 
     const msg = `✅ ₹${amount} payment received for ${plan.name}. Your membership is now active until ${newExpiryDate}. Receipt: /api/receipts/renewal/${paymentId}`;
     await env.DB.batch([

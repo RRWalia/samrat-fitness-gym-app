@@ -83,16 +83,21 @@ export async function recordAttendance(env, { member, source, qrSession, correct
     noShowCaseResolved: caseResolved
   });
 
+  // Shape mirrors backend/src/services/checkin.service.js recordAttendance():
+  // the React MemberCheckIn screen reads member.name, checkInTime,
+  // streak.{current,best} and noShowCaseResolved from it.
   return {
     attendanceId: attRes.meta?.last_row_id,
-    memberId: member.id,
-    memberName: member.name,
-    source,
     checkInTime: gymTimeDisplay(env, nowDate),
+    member: {
+      id: member.id,
+      name: member.name,
+      phone: member.phone,
+      status: member.status
+    },
     streak: {
       current: streak.current_value,
       best: streak.best_value,
-      rule: streak.rule_type || configuredRule,
       target: streak.target || 4
     },
     noShowCaseResolved: caseResolved

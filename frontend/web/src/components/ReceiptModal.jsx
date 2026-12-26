@@ -86,10 +86,10 @@ export default function ReceiptModal({ paymentId, onClose }) {
               </div>
             </div>
 
-            {/* Security Badge */}
+            {/* Record Badge */}
             <div className="flex items-center gap-2 p-2.5 bg-emerald-500/5 rounded-lg border border-emerald-500/20 text-[11px] text-emerald-400">
               <ShieldCheck className="w-4 h-4 flex-shrink-0" />
-              <span>Idempotent webhook verified. Membership extended on database.</span>
+              <span>Recorded in the payment ledger. Membership extended on database.</span>
             </div>
 
             {/* Actions */}
