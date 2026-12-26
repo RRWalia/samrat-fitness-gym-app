@@ -18,10 +18,17 @@ import { buildMemberProfile } from './services/memberProfile.js';
 
 export const app = new Hono();
 
-// Never cache API operational responses at edge or browser.
+// Never cache API operational responses at edge or browser; add baseline
+// security headers to every API response.
 app.use('/api/*', async (c, next) => {
   await next();
   c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+  c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+  c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
 });
 
 // Public health probe

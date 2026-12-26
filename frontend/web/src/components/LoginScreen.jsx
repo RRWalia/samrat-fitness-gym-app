@@ -112,6 +112,7 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
   useEffect(() => {
     if (!config?.configured || !config.clientId || !buttonRef.current) return;
     let cancelled = false;
+    let resizeCleanup = () => {};
 
     const initButton = () => {
       if (cancelled || !window.google?.accounts?.id || !buttonRef.current) return;
@@ -153,22 +154,41 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
         auto_select: false,
         cancel_on_tap_outside: true
       });
-      const containerWidth = buttonRef.current?.parentElement?.clientWidth || 340;
-      const buttonWidth = Math.max(240, Math.min(384, Math.floor(containerWidth)));
-      buttonRef.current.innerHTML = '';
-      window.google.accounts.id.renderButton(buttonRef.current, {
-        theme: 'filled_black',
-        size: 'large',
-        shape: 'pill',
-        logo_alignment: 'left',
-        text: 'continue_with_google',
-        width: buttonWidth
-      });
+      let renderedWidth = 0;
+      const renderAtWidth = () => {
+        if (cancelled || !buttonRef.current || !window.google?.accounts?.id) return;
+        const containerWidth = buttonRef.current.parentElement?.clientWidth || 340;
+        const buttonWidth = Math.max(240, Math.min(384, Math.floor(containerWidth)));
+        if (buttonWidth === renderedWidth) return;
+        renderedWidth = buttonWidth;
+        buttonRef.current.innerHTML = '';
+        window.google.accounts.id.renderButton(buttonRef.current, {
+          theme: 'filled_black',
+          size: 'large',
+          shape: 'pill',
+          logo_alignment: 'left',
+          text: 'continue_with_google',
+          width: buttonWidth
+        });
+      };
+      renderAtWidth();
+      let resizeFrame = 0;
+      const onResize = () => {
+        window.cancelAnimationFrame(resizeFrame);
+        resizeFrame = window.requestAnimationFrame(renderAtWidth);
+      };
+      window.addEventListener('resize', onResize);
+      window.addEventListener('orientationchange', onResize);
+      resizeCleanup = () => {
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('orientationchange', onResize);
+        window.cancelAnimationFrame(resizeFrame);
+      };
     };
 
     if (window.google?.accounts?.id) {
       initButton();
-      return () => { cancelled = true; };
+      return () => { cancelled = true; resizeCleanup(); };
     }
 
     const existing = document.querySelector(`script[src="${GIS_SCRIPT}"]`);
@@ -183,6 +203,7 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
     script.addEventListener('error', () => { if (!cancelled) setError('Could not load Google sign-in. Check your connection and refresh.'); });
     return () => {
       cancelled = true;
+      resizeCleanup();
       script.removeEventListener('load', initButton);
     };
   }, [config]);

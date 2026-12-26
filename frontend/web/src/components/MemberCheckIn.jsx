@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { QrCode, CheckCircle2, AlertCircle, Smartphone, Loader2, ShieldCheck, RefreshCw } from 'lucide-react';
+import { QrCode, CheckCircle2, AlertCircle, Smartphone, Loader2, ShieldCheck } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { memberCheckIn } from '../api';
 
@@ -119,15 +119,12 @@ function ExpiredOrInvalidLink({ title, description, detail }) {
         <li><span className="font-bold text-amber-400">3.</span> Still stuck? Ask the front desk for a quick assisted check-in.</li>
       </ol>
 
-      <div className="mt-5 flex flex-col gap-2.5">
-        <button
-          type="button"
-          onClick={() => window.location.reload()}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 py-3 text-sm font-bold text-slate-950 shadow-md shadow-amber-500/20 transition-all hover:from-amber-300"
-        >
-          <RefreshCw className="h-4 w-4" />
-          Reload check-in page
-        </button>
+      <p className="mt-5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm font-semibold leading-5 text-amber-300">
+        Scan the refreshed QR code on the kiosk screen to start again — reloading this page won't help, because the code
+        in your link has already changed.
+      </p>
+
+      <div className="mt-4 flex flex-col gap-2.5">
         <a
           href="/"
           className="text-xs font-medium text-slate-400 transition-colors hover:text-slate-200"
