@@ -9,6 +9,10 @@ compatibility_date = "2026-01-01"
 directory = "../frontend/web/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+# /api/* must always execute the Worker: without this, browser navigations
+# (Accept: text/html) to API paths are answered by the SPA fallback HTML
+# instead of JSON, which silently breaks clients expecting JSON.
+run_worker_first = ["/api/*"]
 
 # Managed, durable serverless SQLite database (no persistent disk needed).
 # Replace database_id after running: npx wrangler d1 create samrat-fitness-db
