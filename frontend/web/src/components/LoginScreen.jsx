@@ -153,13 +153,16 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
         auto_select: false,
         cancel_on_tap_outside: true
       });
+      const containerWidth = buttonRef.current?.parentElement?.clientWidth || 340;
+      const buttonWidth = Math.max(240, Math.min(384, Math.floor(containerWidth)));
+      buttonRef.current.innerHTML = '';
       window.google.accounts.id.renderButton(buttonRef.current, {
         theme: 'filled_black',
         size: 'large',
         shape: 'pill',
         logo_alignment: 'left',
         text: 'continue_with_google',
-        width: 320
+        width: buttonWidth
       });
     };
 
@@ -183,6 +186,10 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
       script.removeEventListener('load', initButton);
     };
   }, [config]);
+
+  useEffect(() => {
+    document.title = 'Staff Login · Samrat Fitness King';
+  }, []);
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#070b12] text-slate-100 selection:bg-amber-400 selection:text-slate-950">
@@ -369,7 +376,9 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
 
             {config?.configured && (
               <div className="space-y-4">
-                <div className="flex min-h-[48px] items-center justify-center" ref={buttonRef} />
+                <div className="flex min-h-[48px] w-full items-center justify-center">
+                  <div className="gsi-button-shell" ref={buttonRef} />
+                </div>
 
                 {loading && (
                   <div className="flex items-center justify-center gap-2 text-xs text-slate-400">
@@ -393,19 +402,19 @@ export default function LoginScreen({ onLogin, notice, theme, onToggleTheme }) {
                   </span>
                   <span>
                     <span className="block text-xs font-semibold text-slate-200">Remember me on this device</span>
-                    <span className="mt-0.5 block text-[10px] leading-4 text-slate-500">Keeps your session for up to 30 days instead of 8 hours.</span>
+                    <span className="mt-0.5 block text-xs leading-4 text-slate-400">Keeps your session for up to 30 days instead of 8 hours.</span>
                   </span>
                 </label>
               </div>
             )}
 
-            <div className="mt-6 flex items-center justify-center gap-2 border-t border-slate-800 pt-5 text-[10px] font-medium text-slate-600">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-500/70" />
+            <div className="mt-6 flex items-center justify-center gap-2 border-t border-slate-800 pt-5 text-xs font-medium text-slate-400">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
               No passwords stored · Sessions expire automatically
             </div>
           </div>
 
-          <p className="mt-5 text-center text-[10px] leading-4 text-slate-700">
+          <p className="mt-5 text-center text-xs leading-5 text-slate-400">
             Authorized Samrat Fitness King staff only. Access is logged for security and accountability.
           </p>
         </section>

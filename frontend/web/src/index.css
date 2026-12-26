@@ -46,6 +46,22 @@
   mask-image: linear-gradient(to bottom, black, transparent 88%);
 }
 
+/* Clip the Google Identity Services iframe tightly to the pill shape so
+   Chromium does not paint a white rectangular box in dark mode. */
+.gsi-button-shell {
+  color-scheme: light;
+  border-radius: 9999px;
+  overflow: hidden;
+  line-height: 0;
+  background-color: #131314;
+}
+
+.gsi-button-shell iframe {
+  display: block;
+  margin: 0 !important;
+  border-radius: 9999px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
