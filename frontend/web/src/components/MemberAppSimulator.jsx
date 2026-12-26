@@ -389,9 +389,9 @@ export default function MemberAppSimulator({ selectedMemberId, onMemberChange })
               ))}
             </div>
 
-            <div className="p-3 bg-slate-900 rounded-xl border border-slate-800 text-[10px] text-slate-400 flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              Verified Razorpay payment engine with instant receipt
+            <div className="p-3 bg-slate-900 rounded-xl border border-amber-500/30 text-[10px] text-amber-300 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 flex-shrink-0" />
+              Simulation mode — payments are marked paid without an online gateway. Real Razorpay integration pending; collect actual payments at the front desk.
             </div>
           </div>
         )}

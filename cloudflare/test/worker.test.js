@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
-import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken } from '../src/lib/crypto.js';
+import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken, portalTokenFor, verifyPortalToken } from '../src/lib/crypto.js';
 import { gymToday, addDaysYmd, addMonthsYmd, diffDaysYmd, isoWeekKey } from '../src/lib/date.js';
 import { nextStreakValue } from '../src/services/checkin.js';
 import { parseCsv } from '../src/services/csvImport.js';
@@ -91,4 +91,22 @@ test('CSV parser handles BOM, CRLF, and quoted fields with commas', () => {
   assert.equal(rows.length, 2);
   assert.deepEqual(rows[0], ['name', 'phone', 'plan']);
   assert.deepEqual(rows[1], ['Patel, Aarav', '+91 98765 43210', 'Monthly Gold']);
+});
+
+test('Member portal magic-link tokens sign, verify, and reject tampering/expiry', async () => {
+  const env = { MEMBER_PORTAL_SECRET: 'portal-secret-for-samrat-fitness-members' };
+  const token = await portalTokenFor(env, 42, 30);
+  assert.ok(token.startsWith('SFKMP_'));
+
+  const payload = await verifyPortalToken(env, token);
+  assert.equal(payload.mid, 42);
+  assert.ok(payload.exp > Math.floor(Date.now() / 1000));
+
+  assert.equal(await verifyPortalToken({ MEMBER_PORTAL_SECRET: 'other-secret' }, token), null);
+  assert.equal(await verifyPortalToken(env, `${token}x`), null);
+  assert.equal(await verifyPortalToken(env, token.replace('SFKMP_', 'SFKMP_!')), null);
+  assert.equal(await verifyPortalToken(env, 'SFKMP_garbage.nosig'), null);
+
+  const expired = await portalTokenFor({ MEMBER_PORTAL_SECRET: env.MEMBER_PORTAL_SECRET }, 7, -1);
+  assert.equal(await verifyPortalToken(env, expired), null);
 });

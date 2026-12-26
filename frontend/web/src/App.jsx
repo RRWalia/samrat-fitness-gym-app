@@ -7,6 +7,7 @@ import MemberAppSimulator from './components/MemberAppSimulator';
 import FrontDeskKiosk from './components/FrontDeskKiosk';
 import TrainerView from './components/TrainerView';
 import MemberCheckIn from './components/MemberCheckIn';
+import MemberPortal from './components/MemberPortal';
 import {
   clearStoredSession,
   fetchCurrentUser,
@@ -74,6 +75,14 @@ export default function App() {
     typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/member-checkin';
   if (isMemberCheckIn) {
     return <MemberCheckIn />;
+  }
+
+  // Member-facing magic-link portal (/member?token=SFKMP_xxx) shared by staff
+  // over WhatsApp. Also outside the staff auth flow: the token is the credential.
+  const isMemberPortal =
+    typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '') === '/member';
+  if (isMemberPortal) {
+    return <MemberPortal />;
   }
 
   const allowedViews = useMemo(() => viewsForRole(session?.user?.role), [session?.user?.role]);

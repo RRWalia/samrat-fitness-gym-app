@@ -40,7 +40,7 @@ export default function RenewalModal({ memberId, memberName, onClose, onSuccess 
         member_id: memberId,
         plan_id: selectedPlanId,
         amount: selectedPlan.finalPayable,
-        payment_method: 'Razorpay UPI / Instant Simulation'
+        payment_method: 'Front-desk simulation (no gateway)'
       });
 
       if (res.success) {

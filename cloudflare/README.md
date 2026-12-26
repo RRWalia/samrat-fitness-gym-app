@@ -41,9 +41,21 @@ npx wrangler secret put JWT_SECRET
 npx wrangler secret put QR_TOKEN_SECRET
 npx wrangler secret put GOOGLE_CLIENT_ID
 npx wrangler secret put INITIAL_OWNER_EMAIL
+npx wrangler secret put MEMBER_PORTAL_SECRET
 ```
 
 > Add your deployed `https://...` origin (custom domain or `*.workers.dev`) to **Authorized JavaScript origins** in Google Cloud Console for `GOOGLE_CLIENT_ID`.
+
+### Member portal (magic link)
+
+Members get a personal link (`/member?token=SFKMP_...`, HMAC-signed with
+`MEMBER_PORTAL_SECRET`, 30-day validity) that staff generate from the Member 360°
+drawer — "Create portal link" → "Send on WhatsApp" (opens `wa.me` pre-filled).
+The portal shows plan + expiry, receipts, streak, gym timings, and lets the
+member request a freeze (1–90 days). Requests land in `MemberPortalRequests`;
+staff approve/reject in the same drawer — approving pauses the membership from
+today and the expiry extends automatically on resume (same logic as staff pause).
+Renewals remain front-desk for now (no online gateway).
 
 ## 4. Deploy
 
@@ -72,3 +84,4 @@ Implemented on `cloudflare-workers-d1`:
 - Renewals (`expiring`, `scan`, `process` guarded by `PAYMENT_MODE=demo`), Add-on receipts (`Payments.order_id` linked)
 - Add-ons (`list`, `purchase` guarded by `PAYMENT_MODE=demo`, `log-usage`, `active-orders`)
 - Dashboard (`stats`, `settings` GET/PUT, `audit-logs`), Plans, and Users (`list`, `create`, `patch` with session revocation on scope change)
+- Member portal (magic-link): `GET /api/member-portal/:token`, `POST /api/member-portal/:token/freeze-request` (public, token = credential); staff: `GET /api/members/:id/portal-link`, `GET /api/members/:id/portal-requests`, `POST /api/portal/freeze-requests/:id/review`
