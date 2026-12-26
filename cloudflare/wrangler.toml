@@ -15,7 +15,7 @@ not_found_handling = "single-page-application"
 [[d1_databases]]
 binding = "DB"
 database_name = "samrat-fitness-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "11408775-b1cf-4f19-99f5-bccec09e94eb"
 migrations_dir = "migrations"
 
 # Optional: Cloudflare R2 bucket for trainer/add-on images, receipts, and SQLite exports.
