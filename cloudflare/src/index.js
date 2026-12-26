@@ -103,9 +103,18 @@ function publicUser(u) {
 
 // ---------- Auth Routes ----------
 app.get('/api/auth/config', (c) => {
+  const clientId = String(c.env.GOOGLE_CLIENT_ID || '').trim() || null;
+  // Match the Express backend's contract (backend/src/controllers/auth.controller.js):
+  // the login screen reads result.googleSignIn.{configured,clientId}. Keep the
+  // flat googleClientId/gymName/roleOptions fields for other consumers.
+  c.header('Cache-Control', 'no-store');
   return c.json({
     success: true,
-    googleClientId: c.env.GOOGLE_CLIENT_ID || null,
+    googleSignIn: {
+      configured: Boolean(clientId),
+      clientId
+    },
+    googleClientId: clientId,
     gymName: c.env.GYM_NAME || 'Samrat Fitness King',
     roleOptions: ROLE_SELECTION_OPTIONS
   });
