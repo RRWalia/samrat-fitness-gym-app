@@ -147,14 +147,15 @@ export default function RenewalModal({ memberId, memberName, onClose, onSuccess 
               </div>
             </div>
 
-            {/* Integrity Guarantee */}
+            {/* Integrity disclosure */}
             <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800 text-[11px] space-y-1 text-slate-400">
-              <div className="flex items-center gap-1.5 text-emerald-400 font-medium">
+              <div className="flex items-center gap-1.5 text-amber-400 font-medium">
                 <ShieldCheck className="w-4 h-4" />
-                Verified Payment Guarantee
+                Front-desk simulation — no online gateway yet
               </div>
               <p>
-                Membership extends automatically upon verified payment webhook. Downloadable receipt generated instantly.
+                Recording a renewal here marks it paid and extends the membership instantly without verifying real money.
+                Collect cash/UPI at the counter; a verified Razorpay integration is coming.
               </p>
             </div>
 

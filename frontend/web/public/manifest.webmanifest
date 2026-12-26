@@ -1,0 +1,12 @@
+{
+  "name": "Samrat Fitness King",
+  "short_name": "Samrat FK",
+  "description": "Staff workspace and member portal for Samrat Fitness King.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070b12",
+  "theme_color": "#070b12",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

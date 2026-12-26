@@ -13,7 +13,7 @@ import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurren
 import { logAudit, ensureOwnerBootstrap, verifyGoogleIdToken } from './lib/db.js';
 import { getSettings, recordAttendance } from './services/checkin.js';
 import { runDailyNoShowScan, runRenewalScan, processPaymentVerification } from './services/automation.js';
-import { buildSampleTemplateCsv, buildImportPreview, commitImport } from './services/csvImport.js';
+import { buildSampleTemplateCsv, buildImportPreview, commitImport, summarizeRows, previewIssues, ROW_PREVIEW_LIMIT, MAX_CSV_ROWS } from './services/csvImport.js';
 import { buildMemberProfile } from './services/memberProfile.js';
 
 export const app = new Hono();
@@ -261,7 +261,8 @@ app.post('/api/public/member-checkin', async (c) => {
         return c.json({
           success: false,
           error: `You already checked in ${diffMinutes} min(s) ago.`,
-          alreadyCheckedIn: true
+          alreadyCheckedIn: true,
+          lastCheckInTime: lastAtt.check_in_time
         }, 429);
       }
     }
@@ -277,8 +278,7 @@ app.post('/api/public/member-checkin', async (c) => {
 
     return c.json({
       success: true,
-      message: `Welcome, ${member.name}! You're checked in.`,
-      member: { id: member.id, name: member.name },
+      message: `Welcome to Samrat Fitness King, ${member.name}! 🎉`,
       ...result
     });
   } catch (err) {
@@ -303,65 +303,227 @@ app.get('/api/attendance/qr-session', attendanceAccess, async (c) => {
 app.post('/api/attendance/check-in', attendanceAccess, async (c) => {
   const user = c.get('user');
   const body = await c.req.json().catch(() => ({}));
-  const source = body.source || 'Assisted';
+  const { member_id, phone, source = 'QR', qr_session, correction_reason } = body;
+
   if (!['QR', 'Assisted', 'Manual'].includes(source)) {
     return c.json({ success: false, error: 'Invalid check-in source.' }, 400);
   }
-  const member = body.member_id
-    ? await c.env.DB.prepare('SELECT * FROM Members WHERE id = ?').bind(body.member_id).first()
-    : await c.env.DB.prepare("SELECT * FROM Members WHERE REPLACE(REPLACE(phone, ' ', ''), '+', '') = ?").bind(String(body.phone || '').replace(/\D/g, '')).first();
-  if (!member) return c.json({ success: false, error: 'Member not found.' }, 404);
+  if (user.role === ROLES.FRONT_DESK && !['QR', 'Assisted'].includes(source)) {
+    return c.json({ success: false, error: 'Front desk accounts may record assisted or QR check-ins only.', code: 'FORBIDDEN' }, 403);
+  }
+  if (source === 'QR' && !(await isCurrentQrToken(c.env, qr_session))) {
+    return c.json({ success: false, error: 'This QR code is invalid or has expired. Please scan the current kiosk code.' }, 400);
+  }
+  if (source === 'Assisted' && (!correction_reason || String(correction_reason).trim().length < 3)) {
+    return c.json({ success: false, error: 'A reason is required for assisted check-in.' }, 400);
+  }
+
+  let member;
+  if (member_id) {
+    member = await c.env.DB.prepare('SELECT * FROM Members WHERE id = ?').bind(member_id).first();
+  } else if (phone) {
+    member = await c.env.DB.prepare('SELECT * FROM Members WHERE phone = ?').bind(phone).first();
+  }
+
+  if (!member) {
+    return c.json({ error: 'Member not found. Please verify member ID or phone.' }, 404);
+  }
+
+  if (member.status === 'Blocked' || member.status === 'Cancelled') {
+    return c.json({ error: `Member access is ${member.status}. Please contact front desk.` }, 403);
+  }
+
+  // Check active membership (QR check-ins require an unexpired membership)
+  const activeMembership = await c.env.DB.prepare(`
+    SELECT * FROM Memberships
+    WHERE member_id = ? AND status = 'Active' AND expiry_date >= ?
+    ORDER BY expiry_date DESC LIMIT 1
+  `).bind(member.id, gymToday(c.env)).first();
+
+  if (!activeMembership && source === 'QR') {
+    return c.json({
+      error: 'Membership is expired or inactive. Please renew to check-in via QR.',
+      memberId: member.id,
+      memberName: member.name,
+      needsRenewal: true
+    }, 400);
+  }
+
+  // Duplicate scan prevention (QR source only, mirroring Express)
+  const settings = await getSettings(c.env);
+  const windowMinutes = settings.duplicate_scan_window_minutes || 30;
+  const lastCheckIn = await c.env.DB.prepare(
+    'SELECT check_in_time FROM Attendance WHERE member_id = ? ORDER BY check_in_time DESC LIMIT 1'
+  ).bind(member.id).first();
+
+  if (lastCheckIn?.check_in_time && source === 'QR') {
+    const lastTime = new Date(String(lastCheckIn.check_in_time).replace(' ', 'T') + '+05:30').getTime();
+    const diffMinutes = Math.floor((Date.now() - lastTime) / (1000 * 60));
+    if (diffMinutes >= 0 && diffMinutes < windowMinutes) {
+      return c.json({
+        error: `Duplicate scan rejected. Already checked in ${diffMinutes} min(s) ago. Window is ${windowMinutes} mins.`,
+        alreadyCheckedIn: true,
+        lastCheckInTime: lastCheckIn.check_in_time
+      }, 429);
+    }
+  }
 
   const result = await recordAttendance(c.env, {
     member,
     source,
-    qrSession: body.qr_session || null,
-    correctionReason: body.correction_reason || null,
+    qrSession: qr_session,
+    correctionReason: correction_reason,
     actorId: user.id,
     actorType: actorTypeForRole(user.role),
     staffActorId: user.id
   });
-  return c.json({ success: true, message: `Checked in ${member.name}.`, data: result });
+
+  return c.json({
+    success: true,
+    message: `Welcome to Samrat Fitness King, ${member.name}! 🎉`,
+    ...result
+  });
 });
 
 app.get('/api/attendance/history', attendanceAccess, async (c) => {
-  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit') || 50)));
-  const { results } = await c.env.DB.prepare(`
-    SELECT a.*, m.name AS member_name, m.phone AS member_phone
-    FROM Attendance a JOIN Members m ON a.member_id = m.id
-    ORDER BY a.check_in_time DESC LIMIT ?
-  `).bind(limit).all();
+  const memberId = c.req.query('member_id');
+  const safeLimit = Math.min(100, Math.max(1, Number.parseInt(c.req.query('limit'), 10) || 50));
+
+  let query = `
+    SELECT a.id, a.check_in_time, a.source, a.correction_reason,
+           m.id as member_id, m.name as member_name, m.phone as member_phone,
+           m.risk_state, s.current_value as current_streak
+    FROM Attendance a
+    JOIN Members m ON a.member_id = m.id
+    LEFT JOIN Streaks s ON m.id = s.member_id
+  `;
+  const params = [];
+  if (memberId) {
+    query += ' WHERE a.member_id = ? ';
+    params.push(memberId);
+  }
+  query += ' ORDER BY a.check_in_time DESC LIMIT ? ';
+  params.push(safeLimit);
+
+  const { results } = await c.env.DB.prepare(query).bind(...params).all();
   return c.json({ success: true, count: (results || []).length, data: results || [] });
 });
 
 // Red-list / No-Show
 app.use('/api/red-list*', requireAuth, fullAccess);
 app.get('/api/red-list', async (c) => {
-  const { results } = await c.env.DB.prepare(`
-    SELECT nc.*, m.name, m.phone, m.risk_state
-    FROM NoShowCases nc JOIN Members m ON nc.member_id = m.id
-    WHERE nc.status IN ('Open', 'Contacted', 'Follow-up due')
-    ORDER BY nc.risk_days DESC
-  `).all();
-  return c.json({ success: true, count: (results || []).length, data: results || [] });
+  const band = c.req.query('band');
+  const status = c.req.query('status');
+
+  let query = `
+    SELECT c.id as case_id, c.member_id, c.threshold_date, c.risk_days, c.status as case_status,
+           c.next_action_date, c.created_at, c.updated_at,
+           m.name as member_name, m.phone as member_phone, m.email as member_email,
+           m.risk_state, m.status as member_status,
+           p.name as plan_name, ms.expiry_date as membership_expiry,
+           (SELECT MAX(check_in_time) FROM Attendance WHERE member_id = m.id) as last_attendance_time
+    FROM NoShowCases c
+    JOIN Members m ON c.member_id = m.id
+    LEFT JOIN Memberships ms ON m.id = ms.member_id AND ms.status = 'Active'
+    LEFT JOIN Plans p ON ms.plan_id = p.id
+    WHERE 1=1
+  `;
+  const params = [];
+
+  if (status && status !== 'All') {
+    query += ' AND c.status = ? ';
+    params.push(status);
+  }
+  if (band === '10-14') {
+    query += ' AND c.risk_days >= 10 AND c.risk_days <= 14 ';
+  } else if (band === '15-21') {
+    query += ' AND c.risk_days >= 15 AND c.risk_days <= 21 ';
+  } else if (band === '22+') {
+    query += ' AND c.risk_days >= 22 ';
+  }
+  query += ' ORDER BY c.risk_days DESC, c.updated_at DESC ';
+
+  const { results: cases } = await c.env.DB.prepare(query).bind(...params).all();
+  const caseRows = cases || [];
+
+  // Attach latest follow-ups for each case (latest first, like Express).
+  let followUpsByCase = new Map();
+  if (caseRows.length > 0) {
+    const placeholders = caseRows.map(() => '?').join(',');
+    const fuRes = await c.env.DB.prepare(`
+      SELECT id, case_id, channel, outcome, notes, staff_id, timestamp, next_action_date
+      FROM FollowUps
+      WHERE case_id IN (${placeholders})
+      ORDER BY timestamp DESC
+    `).bind(...caseRows.map((r) => r.case_id)).all();
+    followUpsByCase = new Map();
+    for (const fu of fuRes.results || []) {
+      if (!followUpsByCase.has(fu.case_id)) followUpsByCase.set(fu.case_id, []);
+      followUpsByCase.get(fu.case_id).push({
+        id: fu.id, channel: fu.channel, outcome: fu.outcome, notes: fu.notes,
+        staff_id: fu.staff_id, timestamp: fu.timestamp, next_action_date: fu.next_action_date
+      });
+    }
+  }
+
+  const data = caseRows.map((row) => ({
+    ...row,
+    followUps: followUpsByCase.get(row.case_id) || []
+  }));
+
+  return c.json({ success: true, count: data.length, data });
 });
 app.post('/api/red-list/scan', async (c) => c.json(await runDailyNoShowScan(c.env)));
 app.post('/api/red-list/follow-up', async (c) => {
   const user = c.get('user');
-  const { case_id, channel, outcome, notes, next_action_date } = await c.req.json();
-  const nowSql = gymNowSql(c.env);
-  await c.env.DB.batch([
-    envRun(c.env, 'INSERT INTO FollowUps (case_id, channel, outcome, notes, staff_id, timestamp, next_action_date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [case_id, channel, outcome || null, notes || null, user.id, nowSql, next_action_date || null]),
-    envRun(c.env, 'UPDATE NoShowCases SET status = ?, next_action_date = COALESCE(?, next_action_date), updated_at = ? WHERE id = ?',
-      [outcome === 'Cancelled' ? 'Closed' : 'Contacted', next_action_date || null, nowSql, case_id])
-  ]);
-  return c.json({ success: true, message: 'Follow-up recorded.' });
-});
+  const body = await c.req.json().catch(() => ({}));
+  const { case_id, channel, outcome, notes, next_action_date } = body;
+  const staff_id = user.id;
 
-function envRun(env, sql, params) {
-  return env.DB.prepare(sql).bind(...params);
-}
+  if (!case_id || !channel || !outcome) {
+    return c.json({ error: 'Missing required follow-up fields: case_id, channel, outcome.' }, 400);
+  }
+
+  const gymCase = await c.env.DB.prepare('SELECT * FROM NoShowCases WHERE id = ?').bind(case_id).first();
+  if (!gymCase) {
+    return c.json({ error: 'No-show case not found.' }, 404);
+  }
+
+  // Determine new case status (mirrors RedListController.recordFollowUp)
+  let newStatus = 'Contacted';
+  if (outcome === 'Cancelled') {
+    newStatus = 'Closed';
+  } else if (next_action_date) {
+    newStatus = 'Follow-up due';
+  }
+
+  const nowSql = gymNowSql(c.env);
+  const fuRes = await c.env.DB.prepare(`
+    INSERT INTO FollowUps (case_id, channel, outcome, notes, staff_id, timestamp, next_action_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(case_id, channel, outcome, notes || '', staff_id, nowSql, next_action_date || null).run();
+
+  await c.env.DB.prepare(`
+    UPDATE NoShowCases
+    SET status = ?, next_action_date = ?, updated_at = ?
+    WHERE id = ?
+  `).bind(newStatus, next_action_date || null, nowSql, case_id).run();
+
+  await logAudit(c.env, staff_id, actorTypeForRole(user.role), 'Record No-Show Follow-up', 'NoShowCases', case_id, { status: gymCase.status }, {
+    status: newStatus,
+    channel,
+    outcome,
+    notes,
+    next_action_date
+  });
+
+  return c.json({
+    success: true,
+    message: `Follow-up logged via ${channel} (${outcome})`,
+    followUpId: fuRes.meta?.last_row_id,
+    newStatus
+  });
+});
 
 // Plans
 app.get('/api/plans', requireAuth, fullAccess, async (c) => {
@@ -373,24 +535,77 @@ app.get('/api/plans', requireAuth, fullAccess, async (c) => {
 app.use('/api/members*', requireAuth);
 app.get('/api/members', memberLookupAccess, async (c) => {
   const user = c.get('user');
-  const search = (c.req.query('search') || '').trim();
-  const like = `%${search}%`;
-  let stmt;
-  if (user.role === ROLES.TRAINER) {
-    stmt = c.env.DB.prepare(
-      'SELECT id, name, phone, status, risk_state, join_date FROM Members WHERE assigned_trainer_id = ? AND (name LIKE ? OR phone LIKE ?) ORDER BY id DESC'
-    ).bind(user.trainerId, like, like);
-  } else if (isFullAccessRole(user.role)) {
-    stmt = c.env.DB.prepare(
-      'SELECT * FROM Members WHERE name LIKE ? OR phone LIKE ? ORDER BY id DESC'
-    ).bind(like, like);
-  } else {
-    stmt = c.env.DB.prepare(
-      'SELECT id, name, phone, status, risk_state, join_date FROM Members WHERE name LIKE ? OR phone LIKE ? ORDER BY id DESC'
-    ).bind(like, like);
+  const { status, risk, search } = c.req.query();
+  const fullAccess = isFullAccessRole(user.role);
+  const trainerAccess = user.role === ROLES.TRAINER;
+
+  const selectFields = fullAccess
+    ? `m.*, ms.id AS membership_id, ms.plan_id, ms.start_date, ms.expiry_date,
+       ms.status AS membership_status, p.name AS plan_name,
+       s.current_value AS current_streak, s.best_value AS best_streak, s.target AS streak_target,
+       (SELECT MAX(check_in_time) FROM Attendance WHERE member_id = m.id) AS last_attendance,
+       (SELECT COUNT(*) FROM Attendance WHERE member_id = m.id AND check_in_time >= ?) AS past_7d_checkins`
+    : `m.id, m.name, m.phone, m.status, m.risk_state, m.assigned_trainer_id,
+       ms.id AS membership_id, ms.start_date, ms.expiry_date, ms.status AS membership_status,
+       p.name AS plan_name, s.current_value AS current_streak,
+       (SELECT MAX(check_in_time) FROM Attendance WHERE member_id = m.id) AS last_attendance`;
+
+  let query = `
+    SELECT ${selectFields}
+    FROM Members m
+    LEFT JOIN Memberships ms ON ms.id = (
+      SELECT inner_ms.id FROM Memberships inner_ms
+      WHERE inner_ms.member_id = m.id
+      ORDER BY (inner_ms.status = 'Active') DESC, inner_ms.expiry_date DESC, inner_ms.id DESC
+      LIMIT 1
+    )
+    LEFT JOIN Plans p ON ms.plan_id = p.id
+    LEFT JOIN Streaks s ON m.id = s.member_id
+    WHERE 1=1
+  `;
+  const params = [];
+  if (fullAccess) params.push(gymNowSql(c.env, new Date(Date.now() - 7 * 86400000)));
+
+  if (trainerAccess) {
+    query += ` AND (
+      m.assigned_trainer_id = ? OR EXISTS (
+        SELECT 1 FROM AddOnOrders ao
+        JOIN AddOns a ON a.id = ao.addon_id
+        WHERE ao.member_id = m.id AND a.type = 'PT'
+          AND COALESCE(ao.trainer_product_id, a.trainer_id) = ?
+      )
+    ) `;
+    params.push(user.trainerId, user.trainerId);
   }
-  const { results } = await stmt.all();
-  return c.json({ success: true, count: (results || []).length, data: results || [] });
+  if (status && status !== 'All') {
+    query += ' AND m.status = ? ';
+    params.push(status);
+  }
+  if (risk && risk !== 'All') {
+    if (risk === 'Risk') query += " AND m.risk_state LIKE 'Risk-%' ";
+    else {
+      query += ' AND m.risk_state = ? ';
+      params.push(risk);
+    }
+  }
+  if (search) {
+    query += ' AND (m.name LIKE ? OR m.phone LIKE ? ';
+    if (fullAccess) query += ' OR m.email LIKE ? ';
+    query += ') ';
+    const term = `%${String(search).slice(0, 80)}%`;
+    params.push(term, term);
+    if (fullAccess) params.push(term);
+  }
+  query += ' ORDER BY m.name ASC ';
+
+  const { results } = await c.env.DB.prepare(query).bind(...params).all();
+  const members = results || [];
+  return c.json({
+    success: true,
+    count: members.length,
+    accessScope: fullAccess ? 'full' : (trainerAccess ? 'assigned_pt_clients' : 'assisted_lookup'),
+    data: members
+  });
 });
 
 app.post('/api/members', fullAccess, async (c) => {
@@ -642,10 +857,22 @@ app.get('/api/members/import/sample', fullAccess, async (c) => {
 app.post('/api/members/import/preview', fullAccess, async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
-    const result = await buildImportPreview(c.env, body.csv || body.content, body.duplicateMode || 'update');
-    return c.json({ success: true, ...result });
+    const preview = await buildImportPreview(c.env, body.csv || body.content, body.duplicateMode || 'update');
+    // Response shape mirrors MembersImportController.previewImport()
+    return c.json({
+      success: true,
+      summary: { ...preview.summary, importable: preview.summary.new + preview.summary.update },
+      duplicateMode: preview.duplicateMode,
+      detectedColumns: preview.detectedColumns,
+      availablePlans: preview.availablePlanNames,
+      truncated: preview.truncated,
+      ignoredRows: preview.ignoredRows,
+      maxRows: MAX_CSV_ROWS,
+      rows: summarizeRows(preview.rows).slice(0, ROW_PREVIEW_LIMIT),
+      issues: previewIssues(preview.rows)
+    });
   } catch (err) {
-    return c.json({ success: false, error: err.message || 'Unable to preview CSV.' }, 400);
+    return c.json({ success: false, error: err.message || 'Unable to read that CSV file.' }, 400);
   }
 });
 
@@ -654,16 +881,23 @@ app.post('/api/members/import', fullAccess, async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const result = await commitImport(c.env, c.get('user'), body.csv || body.content, body.duplicateMode || 'update');
     if (!result.ok) {
+      // Mirrors MembersImportController.importMembers() 422 response
       return c.json({
         success: false,
         error: 'No rows could be imported. Fix the reported issues and upload the file again.',
         summary: result.summary,
         issues: result.issues
-      }, 400);
+      }, 422);
     }
-    return c.json({ success: true, message: 'Import complete.', summary: result.summary, affected: result.affected });
+    return c.json({
+      success: true,
+      message: result.message,
+      summary: result.summary,
+      imported: result.imported.slice(0, ROW_PREVIEW_LIMIT),
+      issues: result.issues
+    }, 201);
   } catch (err) {
-    return c.json({ success: false, error: err.message || 'Unable to import CSV.' }, 400);
+    return c.json({ success: false, error: 'Import failed. No changes were saved.' }, 500);
   }
 });
 
@@ -677,47 +911,217 @@ app.get('/api/members/:id/profile', memberLookupAccess, async (c) => {
   return c.json(result.payload, result.status);
 });
 
+async function trainerCanAccessMemberDB(env, trainerId, memberId) {
+  if (!trainerId) return false;
+  const row = await env.DB.prepare(`
+    SELECT 1
+    FROM Members m
+    WHERE m.id = ? AND (
+      m.assigned_trainer_id = ? OR EXISTS (
+        SELECT 1
+        FROM AddOnOrders ao
+        JOIN AddOns a ON a.id = ao.addon_id
+        WHERE ao.member_id = m.id
+          AND a.type = 'PT'
+          AND COALESCE(ao.trainer_product_id, a.trainer_id) = ?
+      )
+    )
+    LIMIT 1
+  `).bind(memberId, trainerId, trainerId).first();
+  return Boolean(row);
+}
+
 app.get('/api/members/:id', memberLookupAccess, async (c) => {
   const memberId = Number(c.req.param('id'));
-  const member = await c.env.DB.prepare('SELECT * FROM Members WHERE id = ?').bind(memberId).first();
-  if (!member) return c.json({ success: false, error: 'Member not found.' }, 404);
   const user = c.get('user');
-  if (user.role === ROLES.TRAINER && Number(member.assigned_trainer_id) !== Number(user.trainerId)) {
-    return c.json({ success: false, error: 'Not authorized for this member.' }, 403);
+  const fullAccess = isFullAccessRole(user.role);
+  const trainerAccess = user.role === ROLES.TRAINER;
+
+  if (trainerAccess && !(await trainerCanAccessMemberDB(c.env, user.trainerId, memberId))) {
+    return c.json({ success: false, error: 'This member is not assigned to your trainer account.', code: 'FORBIDDEN' }, 403);
   }
-  if (!isFullAccessRole(user.role)) {
-    return c.json({ success: true, data: { id: member.id, name: member.name, phone: member.phone, status: member.status, risk_state: member.risk_state, join_date: member.join_date } });
+
+  const memberFields = fullAccess ? 'm.*' : 'm.id, m.name, m.phone, m.status, m.risk_state, m.join_date, m.assigned_trainer_id';
+  const member = await c.env.DB.prepare(`
+    SELECT ${memberFields}, s.current_value AS current_streak, s.best_value AS best_streak,
+           s.target AS streak_target, s.rule_type AS streak_rule
+    FROM Members m
+    LEFT JOIN Streaks s ON m.id = s.member_id
+    WHERE m.id = ?
+  `).bind(memberId).first();
+  if (!member) return c.json({ success: false, error: 'Member not found.' }, 404);
+
+  const attRes = await c.env.DB.prepare(`
+    SELECT id, check_in_time, source, correction_reason
+    FROM Attendance WHERE member_id = ?
+    ORDER BY check_in_time DESC LIMIT 15
+  `).bind(memberId).all();
+  const attendance = attRes.results || [];
+
+  if (!fullAccess) {
+    if (trainerAccess) {
+      const ptRes = await c.env.DB.prepare(`
+        SELECT ao.id, ao.usage, ao.max_usage, ao.status, ao.created_at,
+               a.title, a.type, a.qualifications
+        FROM AddOnOrders ao
+        JOIN AddOns a ON a.id = ao.addon_id
+        WHERE ao.member_id = ? AND a.type = 'PT'
+          AND COALESCE(ao.trainer_product_id, a.trainer_id) = ?
+        ORDER BY ao.created_at DESC
+      `).bind(memberId, user.trainerId).all();
+      return c.json({
+        success: true,
+        accessScope: 'assigned_pt_client',
+        data: { ...member, attendance, ptOrders: ptRes.results || [] }
+      });
+    }
+
+    const activeMembership = await c.env.DB.prepare(`
+      SELECT ms.id, ms.start_date, ms.expiry_date, ms.status, p.name AS plan_name
+      FROM Memberships ms
+      JOIN Plans p ON p.id = ms.plan_id
+      WHERE ms.member_id = ?
+      ORDER BY (ms.status = 'Active') DESC, ms.expiry_date DESC LIMIT 1
+    `).bind(memberId).first() || null;
+    return c.json({
+      success: true,
+      accessScope: 'assisted_lookup',
+      data: { ...member, activeMembership, attendance }
+    });
   }
-  const [ms, att, addOns] = await Promise.all([
-    c.env.DB.prepare('SELECT * FROM Memberships WHERE member_id = ? ORDER BY expiry_date DESC').bind(memberId).all(),
-    c.env.DB.prepare('SELECT * FROM Attendance WHERE member_id = ? ORDER BY check_in_time DESC LIMIT 20').bind(memberId).all(),
-    c.env.DB.prepare('SELECT ao.*, a.title, a.type FROM AddOnOrders ao JOIN AddOns a ON ao.addon_id = a.id WHERE ao.member_id = ? ORDER BY ao.created_at DESC').bind(memberId).all()
+
+  const [msRes, addOnsRes, noShowRes, notificationsRes] = await Promise.all([
+    c.env.DB.prepare(`
+      SELECT ms.*, p.name AS plan_name, p.duration_months, p.base_price
+      FROM Memberships ms
+      JOIN Plans p ON ms.plan_id = p.id
+      WHERE ms.member_id = ?
+      ORDER BY ms.expiry_date DESC
+    `).bind(memberId).all(),
+    c.env.DB.prepare(`
+      SELECT ao.*, a.title, a.type, a.description, a.price
+      FROM AddOnOrders ao
+      JOIN AddOns a ON ao.addon_id = a.id
+      WHERE ao.member_id = ?
+      ORDER BY ao.id DESC
+    `).bind(memberId).all(),
+    c.env.DB.prepare('SELECT * FROM NoShowCases WHERE member_id = ? ORDER BY id DESC').bind(memberId).all(),
+    c.env.DB.prepare('SELECT * FROM Notifications WHERE member_id = ? ORDER BY created_at DESC LIMIT 10').bind(memberId).all()
   ]);
-  return c.json({ success: true, data: { ...member, memberships: ms.results || [], attendance: att.results || [], addOns: addOns.results || [] } });
+
+  return c.json({
+    success: true,
+    accessScope: 'full',
+    data: {
+      ...member,
+      memberships: msRes.results || [],
+      attendance,
+      addOns: addOnsRes.results || [],
+      noShowCases: noShowRes.results || [],
+      notifications: notificationsRes.results || []
+    }
+  });
 });
 
 // Renewals & Receipts
 app.use('/api/renewals*', requireAuth, fullAccess);
 app.get('/api/renewals/expiring', async (c) => {
+  const { timeframe = 'all' } = c.req.query(); // '7days', '14days', '30days', 'expired', 'all'
   const todayYmd = gymToday(c.env);
-  const cutoffYmd = addDaysYmd(todayYmd, 30);
-  const { results } = await c.env.DB.prepare(`
-    SELECT ms.*, m.name, m.phone, p.name AS plan_name, p.base_price, p.discount
-    FROM Memberships ms JOIN Members m ON ms.member_id = m.id JOIN Plans p ON ms.plan_id = p.id
-    WHERE ms.status = 'Active' AND ms.expiry_date <= ? ORDER BY ms.expiry_date ASC
-  `).bind(cutoffYmd).all();
+
+  let query = `
+    SELECT ms.id as membership_id, ms.member_id, ms.start_date, ms.expiry_date, ms.status as membership_status,
+           m.name as member_name, m.phone as member_phone, m.email as member_email, m.risk_state,
+           p.id as plan_id, p.name as plan_name, p.duration_months, p.base_price, p.discount,
+           CAST((julianday(ms.expiry_date) - julianday(?)) AS INTEGER) as days_to_expiry,
+           (SELECT MAX(check_in_time) FROM Attendance WHERE member_id = m.id) as last_check_in
+    FROM Memberships ms
+    JOIN Members m ON ms.member_id = m.id
+    JOIN Plans p ON ms.plan_id = p.id
+    WHERE m.status IN ('Active', 'Expired')
+  `;
+  const params = [todayYmd];
+
+  if (timeframe === '7days') {
+    query += ' AND ms.expiry_date >= ? AND ms.expiry_date <= ? ';
+    params.push(todayYmd, addDaysYmd(todayYmd, 7));
+  } else if (timeframe === '14days') {
+    query += ' AND ms.expiry_date >= ? AND ms.expiry_date <= ? ';
+    params.push(todayYmd, addDaysYmd(todayYmd, 14));
+  } else if (timeframe === '30days') {
+    query += ' AND ms.expiry_date >= ? AND ms.expiry_date <= ? ';
+    params.push(todayYmd, addDaysYmd(todayYmd, 30));
+  } else if (timeframe === 'expired') {
+    query += ' AND ms.expiry_date < ? ';
+    params.push(todayYmd);
+  }
+
+  query += ' ORDER BY ms.expiry_date ASC ';
+
+  const { results } = await c.env.DB.prepare(query).bind(...params).all();
   return c.json({ success: true, count: (results || []).length, data: results || [] });
 });
+
+app.get('/api/renewals/offers/:memberId', async (c) => {
+  const memberId = Number(c.req.param('memberId'));
+  const member = await c.env.DB.prepare('SELECT * FROM Members WHERE id = ?').bind(memberId).first();
+  if (!member) return c.json({ error: 'Member not found' }, 404);
+
+  const { results: plans } = await c.env.DB.prepare('SELECT * FROM Plans WHERE active = 1 ORDER BY duration_months ASC').all();
+
+  // Check current membership
+  const current = await c.env.DB.prepare(`
+    SELECT ms.*, p.name as plan_name
+    FROM Memberships ms
+    JOIN Plans p ON ms.plan_id = p.id
+    WHERE ms.member_id = ?
+    ORDER BY ms.expiry_date DESC LIMIT 1
+  `).bind(memberId).first() || null;
+
+  const offers = (plans || []).map((p) => {
+    // Loyalty discount: ₹200 extra discount for renewing members
+    const loyaltyBonus = 200;
+    const totalDiscount = (p.discount || 0) + loyaltyBonus;
+    const finalPayable = Math.max(0, p.base_price - totalDiscount);
+    return {
+      planId: p.id,
+      name: p.name,
+      durationMonths: p.duration_months,
+      basePrice: p.base_price,
+      standardDiscount: p.discount,
+      loyaltyBonus,
+      finalPayable,
+      benefits: p.benefits
+    };
+  });
+
+  return c.json({
+    success: true,
+    member: { id: member.id, name: member.name, phone: member.phone },
+    currentMembership: current,
+    offers
+  });
+});
+
 app.post('/api/renewals/scan', async (c) => c.json(await runRenewalScan(c.env)));
 app.post('/api/renewals/process', async (c) => {
   const user = c.get('user');
-  const { member_id, plan_id } = await c.req.json();
-  if (!member_id || !plan_id) return c.json({ success: false, error: 'member_id and plan_id are required.' }, 400);
+  const { member_id, plan_id } = await c.req.json().catch(() => ({}));
+
+  if (!member_id || !plan_id) {
+    return c.json({ success: false, error: 'member_id and plan_id are required.' }, 400);
+  }
+  const member = await c.env.DB.prepare('SELECT id FROM Members WHERE id = ?').bind(member_id).first();
+  const plan = await c.env.DB.prepare('SELECT * FROM Plans WHERE id = ? AND active = 1').bind(plan_id).first();
+  if (!member || !plan) {
+    return c.json({ success: false, error: 'Member or active plan not found.' }, 404);
+  }
+
   if (c.env.NODE_ENV === 'production' && c.env.PAYMENT_MODE !== 'demo') {
     return c.json({ success: false, code: 'PAYMENT_GATEWAY_NOT_CONFIGURED', error: 'Live payment verification is not configured. Connect a payment gateway webhook or set PAYMENT_MODE=demo for testing.' }, 503);
   }
-  const plan = await c.env.DB.prepare('SELECT * FROM Plans WHERE id = ? AND active = 1').bind(plan_id).first();
-  if (!plan) return c.json({ success: false, error: 'Active plan not found.' }, 404);
+
+  // Never trust a browser-supplied payable amount.
   const amount = Math.max(0, plan.base_price - (plan.discount || 0) - 200);
   const result = await processPaymentVerification(c.env, {
     memberId: member_id,
@@ -852,24 +1256,127 @@ app.use('/api/dashboard/*', requireAuth, fullAccess);
 app.get('/api/dashboard/stats', async (c) => {
   const todayYmd = gymToday(c.env);
   const monthPrefix = todayYmd.slice(0, 7);
-  const [activeMembers, checkinsToday, openCases, monthlyRev, onTimeRen, totalPaidRen] = await Promise.all([
+  const sevenDaysAgoSql = gymNowSql(c.env, new Date(Date.now() - 7 * 86400000));
+
+  const [
+    activeMembers,
+    totalMembers,
+    checkinsToday,
+    sevenDayActive,
+    openCases,
+    returnedCases,
+    contactedOrReturned,
+    renewalsDue7d,
+    renewalRevenue,
+    addonRevenue,
+    membersWithAddons,
+    onTimeRen,
+    totalPaidRen,
+    expiredWithoutAction,
+    outOfStock,
+    attendanceTrendRes
+  ] = await Promise.all([
     c.env.DB.prepare("SELECT COUNT(*) as count FROM Members WHERE status = 'Active'").first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM Members').first(),
     c.env.DB.prepare('SELECT COUNT(DISTINCT member_id) as count FROM Attendance WHERE substr(check_in_time, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(DISTINCT member_id) as count FROM Attendance WHERE check_in_time >= ?').bind(sevenDaysAgoSql).first(),
     c.env.DB.prepare("SELECT COUNT(*) as count FROM NoShowCases WHERE status IN ('Open', 'Contacted', 'Follow-up due')").first(),
-    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM Payments WHERE status = 'Paid' AND substr(created_at, 1, 7) = ?").bind(monthPrefix).first(),
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM NoShowCases WHERE status = 'Returned'").first(),
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM NoShowCases WHERE status IN ('Contacted', 'Follow-up due', 'Returned', 'Closed')").first(),
+    c.env.DB.prepare(`
+      SELECT COUNT(*) as count
+      FROM Memberships ms
+      JOIN Members m ON ms.member_id = m.id
+      WHERE ms.status = 'Active' AND m.status = 'Active'
+        AND ms.expiry_date >= ? AND ms.expiry_date <= ?
+    `).bind(todayYmd, addDaysYmd(todayYmd, 7)).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM RenewalOrders WHERE status = 'Paid' AND substr(created_at, 1, 7) = ?").bind(monthPrefix).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM AddOnOrders WHERE status IN ('Paid', 'Active', 'Completed') AND substr(created_at, 1, 7) = ?").bind(monthPrefix).first(),
+    c.env.DB.prepare("SELECT COUNT(DISTINCT member_id) as count FROM AddOnOrders WHERE status IN ('Paid', 'Active', 'Completed')").first(),
     c.env.DB.prepare("SELECT COUNT(*) as count FROM RenewalOrders ro JOIN Memberships ms ON ro.membership_id = ms.id WHERE ro.status = 'Paid' AND substr(ro.created_at, 1, 10) <= ms.start_date").first(),
-    c.env.DB.prepare("SELECT COUNT(*) as count FROM RenewalOrders WHERE status = 'Paid'").first()
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM RenewalOrders WHERE status = 'Paid'").first(),
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM Memberships WHERE status = 'Active' AND expiry_date < ?").bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT title FROM AddOns WHERE type = 'Product' AND stock <= 0").all(),
+    c.env.DB.prepare(`
+      SELECT substr(check_in_time, 1, 10) as check_date, COUNT(DISTINCT member_id) as count
+      FROM Attendance
+      WHERE check_in_time >= ?
+      GROUP BY substr(check_in_time, 1, 10)
+      ORDER BY check_date ASC
+    `).bind(addDaysYmd(todayYmd, -6)).all()
   ]);
-  const totalRen = totalPaidRen?.count || 0;
+
+  const activeMembersCount = activeMembers?.count || 0;
+  const totalMembersCount = totalMembers?.count || 0;
+  const sevenDayActiveCount = sevenDayActive?.count || 0;
+  const attendanceActivityRate = activeMembersCount > 0 ? Math.round((sevenDayActiveCount / activeMembersCount) * 100) : 0;
+
+  const returnedCasesCount = returnedCases?.count || 0;
+  const contactedOrReturnedCount = contactedOrReturned?.count || 0;
+  const recoveryRate = contactedOrReturnedCount > 0 ? Math.round((returnedCasesCount / contactedOrReturnedCount) * 100) : 0;
+
+  const membersWithAddonsCount = membersWithAddons?.count || 0;
+  const addonConversionRate = activeMembersCount > 0 ? Math.round((membersWithAddonsCount / activeMembersCount) * 100) : 0;
+
+  const totalPaidRenewals = totalPaidRen?.count || 0;
+  const onTimeRenewalRate = totalPaidRenewals > 0 ? Math.round(((onTimeRen?.count || 0) / totalPaidRenewals) * 100) : 0;
+
+  // Data Quality Checks (mirrors DashboardController.getStats)
+  const dataAlerts = [];
+  if ((expiredWithoutAction?.count || 0) > 0) {
+    dataAlerts.push({ severity: 'warning', message: `${expiredWithoutAction.count} memberships past expiry date still marked Active.` });
+  }
+  const outOfStockItems = outOfStock.results || [];
+  if (outOfStockItems.length > 0) {
+    dataAlerts.push({ severity: 'info', message: `Stock alert: ${outOfStockItems.map((i) => i.title).join(', ')} is out of stock.` });
+  }
+
   return c.json({
     success: true,
-    stats: {
-      activeMembersCount: activeMembers?.count || 0,
-      checkinsToday: checkinsToday?.count || 0,
-      openNoShowCases: openCases?.count || 0,
-      monthlyRevenue: monthlyRev?.total || 0,
-      onTimeRenewalRate: totalRen > 0 ? Math.round(((onTimeRen?.count || 0) / totalRen) * 100) : 0
+    summary: {
+      activeMembersCount,
+      totalMembersCount,
+      todayCheckinsCount: checkinsToday?.count || 0,
+      sevenDayActiveCount,
+      attendanceActivityRate, // Target: >80%
+      openNoShowCasesCount: openCases?.count || 0,
+      returnedCasesCount,
+      recoveryRate, // Target: >50%
+      renewalsDue7dCount: renewalsDue7d?.count || 0,
+      renewalRevenueThisMonth: renewalRevenue?.total || 0,
+      onTimeRenewalRate, // Target: >80%
+      addonRevenueThisMonth: addonRevenue?.total || 0,
+      addonConversionRate, // Target: >20%
+      dataAlerts,
+      attendanceTrend: attendanceTrendRes.results || []
     }
+  });
+});
+
+// Daily Closing Owner Summary (mirrors DashboardController.getDailySummary)
+app.get('/api/dashboard/daily-summary', async (c) => {
+  const today = new Date().toISOString().split('T')[0];
+  const todayYmd = gymToday(c.env);
+
+  const [todayCheckins, newNoShow, followUpsDone, renewalsCollected, addonSold, tomorrowPt] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(DISTINCT member_id) as count FROM Attendance WHERE substr(check_in_time, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM NoShowCases WHERE substr(created_at, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM FollowUps WHERE substr(timestamp, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM RenewalOrders WHERE status = 'Paid' AND substr(created_at, 1, 10) = ?").bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM AddOnOrders WHERE status IN ('Paid', 'Active') AND substr(created_at, 1, 10) = ?").bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM AddOnOrders WHERE status = \'Active\' AND usage < max_usage').first()
+  ]);
+
+  return c.json({
+    success: true,
+    date: today,
+    gymName: c.env.GYM_NAME || 'Samrat Fitness King',
+    todayCheckins: todayCheckins?.count || 0,
+    newNoShow: newNoShow?.count || 0,
+    followUpsDone: followUpsDone?.count || 0,
+    renewalsCollected: renewalsCollected?.total || 0,
+    addonSold: addonSold?.total || 0,
+    tomorrowPtCount: tomorrowPt?.count || 0
   });
 });
 
@@ -917,8 +1424,8 @@ app.put('/api/dashboard/settings', async (c) => {
 });
 
 app.get('/api/dashboard/audit-logs', async (c) => {
-  const { results } = await c.env.DB.prepare('SELECT * FROM AuditLogs ORDER BY id DESC LIMIT 100').all();
-  return c.json({ success: true, data: results || [] });
+  const { results } = await c.env.DB.prepare('SELECT * FROM AuditLogs ORDER BY timestamp DESC LIMIT 50').all();
+  return c.json({ success: true, count: (results || []).length, data: results || [] });
 });
 
 // Users
