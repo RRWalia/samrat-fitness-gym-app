@@ -194,6 +194,7 @@ class MembersController {
         phone,
         email,
         plan_id,
+        consent = 0,
         assigned_trainer_id = null,
         join_date = new Date().toISOString().split('T')[0]
       } = req.body;
@@ -207,11 +208,13 @@ class MembersController {
         return res.status(409).json({ success: false, error: 'Phone number already registered.' });
       }
 
+      const consentValue = consent === true || consent === 1 || consent === '1' ? 1 : 0;
+
       const tx = db.transaction(() => {
         const memRes = db.prepare(`
           INSERT INTO Members (name, phone, email, consent, join_date, status, risk_state, assigned_trainer_id)
-          VALUES (?, ?, ?, 1, ?, 'Active', 'Normal', ?)
-        `).run(String(name).trim(), String(phone).trim(), email ? String(email).trim() : null, join_date, assigned_trainer_id || null);
+          VALUES (?, ?, ?, ?, ?, 'Active', 'Normal', ?)
+        `).run(String(name).trim(), String(phone).trim(), email ? String(email).trim() : null, consentValue, join_date, assigned_trainer_id || null);
         const memberId = memRes.lastInsertRowid;
 
         db.prepare(`
@@ -234,9 +237,9 @@ class MembersController {
         `).run(memberId, msRes.lastInsertRowid, `REG_${Date.now()}`, amount);
 
         logAudit(req.user.id, actorTypeForRole(req.user.role), 'Register New Member', 'Members', memberId, null, {
-          name, phone, planName: plan.name, amount, expiryDate
+          name, phone, planName: plan.name, amount, expiryDate, consent: consentValue
         });
-        return { memberId, name, phone, planName: plan.name, expiryDate };
+        return { memberId, name, phone, planName: plan.name, expiryDate, consent: consentValue };
       });
 
       return res.status(201).json({ success: true, message: 'Member registered successfully.', data: tx() });
@@ -248,6 +251,7 @@ class MembersController {
 
   static toggleStatus(req, res) {
     try {
+      const { gymToday, gymNowSql, addDaysYmd, diffDaysYmd } = require('../utils/date');
       const memberId = Number(req.params.id);
       const { status, reason } = req.body;
       if (!['Paused', 'Active', 'Cancelled', 'Blocked'].includes(status)) {
@@ -256,19 +260,57 @@ class MembersController {
       const member = db.prepare('SELECT * FROM Members WHERE id = ?').get(memberId);
       if (!member) return res.status(404).json({ success: false, error: 'Member not found.' });
 
-      db.prepare(`
-        UPDATE Members SET status = ?, risk_state = ?, updated_at = datetime('now', 'localtime') WHERE id = ?
-      `).run(status, status === 'Paused' ? 'Paused' : (status === 'Active' ? 'Normal' : status), memberId);
+      const todayYmd = gymToday();
+      const nowSql = gymNowSql();
 
+      db.prepare(`
+        UPDATE Members SET status = ?, risk_state = ?, updated_at = ? WHERE id = ?
+      `).run(status, status === 'Paused' ? 'Paused' : (status === 'Active' ? 'Normal' : status), nowSql, memberId);
+
+      let extendedDays = 0;
       if (status === 'Paused') {
-        db.prepare("UPDATE Memberships SET status = 'Frozen' WHERE member_id = ? AND status = 'Active'").run(memberId);
+        const activeMs = db.prepare(`
+          SELECT * FROM Memberships WHERE member_id = ? AND status = 'Active'
+          ORDER BY expiry_date DESC, id DESC LIMIT 1
+        `).get(memberId);
+        if (activeMs) {
+          let intervals = [];
+          try {
+            const parsed = JSON.parse(activeMs.freeze_dates || '[]');
+            if (Array.isArray(parsed)) intervals = parsed;
+          } catch {}
+          intervals.push({ pausedAt: todayYmd, resumedAt: null });
+          db.prepare("UPDATE Memberships SET status = 'Frozen', freeze_dates = ? WHERE id = ?")
+            .run(JSON.stringify(intervals), activeMs.id);
+        }
       } else if (status === 'Active') {
-        db.prepare("UPDATE Memberships SET status = 'Active' WHERE member_id = ? AND status = 'Frozen'").run(memberId);
+        const frozenMs = db.prepare(`
+          SELECT * FROM Memberships WHERE member_id = ? AND status = 'Frozen'
+          ORDER BY expiry_date DESC, id DESC LIMIT 1
+        `).get(memberId);
+        if (frozenMs) {
+          let intervals = [];
+          try {
+            const parsed = JSON.parse(frozenMs.freeze_dates || '[]');
+            if (Array.isArray(parsed)) intervals = parsed;
+          } catch {}
+          let newExpiry = frozenMs.expiry_date;
+          const openInterval = [...intervals].reverse().find((i) => i && i.pausedAt && !i.resumedAt);
+          if (openInterval) {
+            extendedDays = Math.max(0, diffDaysYmd(todayYmd, openInterval.pausedAt));
+            openInterval.resumedAt = todayYmd;
+            if (extendedDays > 0) {
+              newExpiry = addDaysYmd(frozenMs.expiry_date, extendedDays);
+            }
+          }
+          db.prepare("UPDATE Memberships SET status = 'Active', expiry_date = ?, freeze_dates = ? WHERE id = ?")
+            .run(newExpiry, JSON.stringify(intervals), frozenMs.id);
+        }
       }
 
       logAudit(req.user.id, actorTypeForRole(req.user.role), `Update Member Status to ${status}`, 'Members', memberId,
-        { previous: member.status }, { new: status, reason });
-      return res.json({ success: true, message: `Member status updated to ${status}.` });
+        { previous: member.status }, { new: status, reason, extendedDays });
+      return res.json({ success: true, message: `Member status updated to ${status}.`, extendedDays });
     } catch (err) {
       console.error('Member status error:', err);
       return res.status(500).json({ success: false, error: 'Unable to update member status.' });

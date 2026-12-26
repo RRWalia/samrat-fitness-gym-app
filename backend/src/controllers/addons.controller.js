@@ -35,7 +35,15 @@ class AddOnsController {
         return res.status(400).json({ success: false, error: 'This item is currently out of stock.' });
       }
 
-      const providerRef = `RZP_ADD_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+      if (process.env.NODE_ENV === 'production' && process.env.PAYMENT_MODE !== 'demo') {
+        return res.status(503).json({
+          success: false,
+          code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          error: 'Live payment verification is not configured. Connect a payment gateway webhook or set PAYMENT_MODE=demo for testing.'
+        });
+      }
+
+      const providerRef = `DEMO_ADD_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
       const result = AutomationService.processPaymentVerification({
         memberId: member_id,
         orderType: 'ADDON',
@@ -46,7 +54,7 @@ class AddOnsController {
         staffRole: req.user.role
       });
 
-      return res.json({ success: true, message: `Successfully purchased ${addon.title}!`, data: result });
+      return res.json({ success: true, simulated: true, message: `Recorded simulated purchase for ${addon.title}.`, data: result });
     } catch (err) {
       console.error('Add-on purchase error:', err);
       return res.status(500).json({ success: false, error: 'Unable to process the add-on purchase.' });

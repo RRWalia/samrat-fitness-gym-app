@@ -4,10 +4,10 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-# Copy root and subpackage definitions
+# Copy root and subpackage definitions and lockfiles (required by npm ci)
 COPY package.json ./
-COPY backend/package.json ./backend/
-COPY frontend/web/package.json ./frontend/web/
+COPY backend/package.json backend/package-lock.json ./backend/
+COPY frontend/web/package.json frontend/web/package-lock.json ./frontend/web/
 
 # Install dependencies
 RUN npm run install:all

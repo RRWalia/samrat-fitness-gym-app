@@ -5,6 +5,7 @@
 // update, no-show resolution, risk-state reset, and audit logging.
 
 const { db, logAudit } = require('../config/database');
+const { gymToday, gymNowSql, gymTimeDisplay, diffDaysYmd, isoWeekKey } = require('../utils/date');
 
 function settings() {
   return (
@@ -12,6 +13,29 @@ function settings() {
       .prepare('SELECT duplicate_scan_window_minutes, streak_rule FROM Settings ORDER BY id DESC LIMIT 1')
       .get() || { duplicate_scan_window_minutes: 30, streak_rule: 'Weekly' }
   );
+}
+
+function nextStreakValue(streak, todayYmd, ruleType) {
+  const lastYmd = streak.last_update ? String(streak.last_update).slice(0, 10) : null;
+  if (!lastYmd) return 1;
+
+  if (ruleType === 'Visit') {
+    return streak.current_value + 1;
+  }
+
+  if (ruleType === 'Calendar') {
+    const gap = diffDaysYmd(todayYmd, lastYmd);
+    if (gap <= 0) return streak.current_value; // already counted today
+    if (gap === 1) return streak.current_value + 1;
+    return 1; // missed a day, reset streak
+  }
+
+  // Default: Weekly — count once per gym-local ISO week; reset if more than 1 week skipped.
+  const currentWeek = isoWeekKey(todayYmd);
+  const lastWeek = isoWeekKey(lastYmd);
+  if (currentWeek === lastWeek) return streak.current_value;
+  const gap = diffDaysYmd(todayYmd, lastYmd);
+  return gap <= 14 ? streak.current_value + 1 : 1;
 }
 
 /**
@@ -25,29 +49,36 @@ function settings() {
  * @param {number|null} params.staffActorId   Value written to Attendance.staff_actor_id.
  */
 function recordAttendance({ member, source, qrSession, correctionReason, actorId, actorType, staffActorId }) {
+  const nowDate = new Date();
+  const nowSql = gymNowSql(nowDate);
+  const todayYmd = gymToday(nowDate);
+
   const attRes = db
     .prepare(`
       INSERT INTO Attendance (member_id, check_in_time, source, qr_session, correction_reason, staff_actor_id)
-      VALUES (?, datetime('now', 'localtime'), ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?)
     `)
-    .run(member.id, source, qrSession || null, correctionReason || null, staffActorId ?? null);
+    .run(member.id, nowSql, source, qrSession || null, correctionReason || null, staffActorId ?? null);
 
-  // Streak engine
+  // Streak engine (rule-aware and gym-timezone anchored)
+  const configuredRule = settings().streak_rule || 'Weekly';
   let streak = db.prepare('SELECT * FROM Streaks WHERE member_id = ?').get(member.id);
   if (!streak) {
     db.prepare(
       `INSERT INTO Streaks (member_id, rule_type, target, current_value, best_value, last_update)
-       VALUES (?, ?, 4, 1, 1, date('now', 'localtime'))`
-    ).run(member.id, settings().streak_rule || 'Weekly');
+       VALUES (?, ?, 4, 1, 1, ?)`
+    ).run(member.id, configuredRule, todayYmd);
     streak = db.prepare('SELECT * FROM Streaks WHERE member_id = ?').get(member.id);
   } else {
-    const newCurrent = streak.current_value + 1;
+    const ruleType = streak.rule_type || configuredRule;
+    const newCurrent = nextStreakValue(streak, todayYmd, ruleType);
     const newBest = Math.max(streak.best_value, newCurrent);
     db.prepare(
-      `UPDATE Streaks SET current_value = ?, best_value = ?, last_update = date('now', 'localtime') WHERE member_id = ?`
-    ).run(newCurrent, newBest, member.id);
+      `UPDATE Streaks SET current_value = ?, best_value = ?, last_update = ? WHERE member_id = ?`
+    ).run(newCurrent, newBest, todayYmd, member.id);
     streak.current_value = newCurrent;
     streak.best_value = newBest;
+    streak.last_update = todayYmd;
   }
 
   // OPERATING LOOP KEY LINK: Resolve open No-Show cases automatically upon check-in!
@@ -61,18 +92,20 @@ function recordAttendance({ member, source, qrSession, correctionReason, actorId
 
   let caseResolved = false;
   if (openCase) {
-    db.prepare(`UPDATE NoShowCases SET status = 'Returned', updated_at = datetime('now', 'localtime') WHERE id = ?`).run(
+    db.prepare(`UPDATE NoShowCases SET status = 'Returned', updated_at = ? WHERE id = ?`).run(
+      nowSql,
       openCase.id
     );
     db.prepare(
       `INSERT INTO FollowUps (case_id, channel, outcome, notes, staff_id, timestamp)
-       VALUES (?, 'Call', 'Will return', 'Member returned and checked in successfully at gym gate!', ?, datetime('now', 'localtime'))`
-    ).run(openCase.id, actorId ?? null);
+       VALUES (?, 'Call', 'Will return', 'Member returned and checked in successfully at gym gate!', ?, ?)`
+    ).run(openCase.id, actorId ?? null, nowSql);
     caseResolved = true;
   }
 
   // Reset member risk_state to Normal
-  db.prepare(`UPDATE Members SET risk_state = 'Normal', updated_at = datetime('now', 'localtime') WHERE id = ?`).run(
+  db.prepare(`UPDATE Members SET risk_state = 'Normal', updated_at = ? WHERE id = ?`).run(
+    nowSql,
     member.id
   );
 
@@ -84,7 +117,7 @@ function recordAttendance({ member, source, qrSession, correctionReason, actorId
     noShowCaseResolved: caseResolved
   });
 
-  const checkInTime = new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+  const checkInTime = gymTimeDisplay(nowDate);
 
   return {
     attendanceId: attRes.lastInsertRowid,

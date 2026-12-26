@@ -388,7 +388,7 @@ class MembersImportController {
           if (row.action === 'new') {
             const memberResult = db.prepare(`
               INSERT INTO Members (name, phone, email, consent, join_date, status, risk_state, assigned_trainer_id)
-              VALUES (?, ?, ?, 1, ?, ?, ?, NULL)
+              VALUES (?, ?, ?, 0, ?, ?, ?, NULL)
             `).run(row.name, row.phone, row.email, row.joinDate, row.status, row.status === 'Paused' ? 'Paused' : 'Normal');
             const memberId = memberResult.lastInsertRowid;
 
@@ -418,19 +418,34 @@ class MembersImportController {
               WHERE id = ?
             `).run(row.name, row.email, row.status, row.status, row.status, row.existingMemberId);
 
-            db.prepare(`
-              UPDATE Memberships SET status = ?
-              WHERE member_id = ? AND id = (
-                SELECT inner_ms.id FROM Memberships inner_ms
-                WHERE inner_ms.member_id = ?
-                ORDER BY (inner_ms.status = 'Active') DESC, inner_ms.expiry_date DESC, inner_ms.id DESC LIMIT 1
-              )
-            `).run(row.membershipStatus, row.existingMemberId, row.existingMemberId);
+            // Prevent overlapping Active memberships when replacing with a new imported row
+            if (row.membershipStatus === 'Active') {
+              db.prepare(`
+                UPDATE Memberships SET status = 'Expired'
+                WHERE member_id = ? AND status = 'Active'
+              `).run(row.existingMemberId);
+            } else {
+              db.prepare(`
+                UPDATE Memberships SET status = ?
+                WHERE member_id = ? AND id = (
+                  SELECT inner_ms.id FROM Memberships inner_ms
+                  WHERE inner_ms.member_id = ?
+                  ORDER BY (inner_ms.status = 'Active') DESC, inner_ms.expiry_date DESC, inner_ms.id DESC LIMIT 1
+                )
+              `).run(row.membershipStatus, row.existingMemberId, row.existingMemberId);
+            }
 
-            db.prepare(`
+            const updatedMsResult = db.prepare(`
               INSERT INTO Memberships (member_id, plan_id, start_date, expiry_date, status, renewal_source)
               VALUES (?, ?, ?, ?, ?, 'CSV_Import')
             `).run(row.existingMemberId, row.planId, row.joinDate, row.expiryDate, row.membershipStatus);
+
+            if (row.planAmount > 0) {
+              db.prepare(`
+                INSERT INTO Payments (member_id, order_id, provider_reference, amount, status, verified_time)
+                VALUES (?, ?, ?, ?, 'Paid', datetime('now', 'localtime'))
+              `).run(row.existingMemberId, updatedMsResult.lastInsertRowid, `IMP_UPD_${importStamp}_${row.existingMemberId}_${updatedMsResult.lastInsertRowid}`, row.planAmount);
+            }
 
             counts.updated += 1;
             affected.push({ memberId: row.existingMemberId, name: row.name, action: 'update' });

@@ -162,7 +162,9 @@ Owners migrating from a spreadsheet or a previous billing tool can load the whol
 
 ## 🗃️ Database Schema
 
-### Core Tables (MySQL / PostgreSQL)
+### Core Tables (SQLite — initialized by `backend/src/config/database.js`)
+
+> The application runs **SQLite** via `better-sqlite3` (`DB_PATH`, defaulting to `backend/gym.db`). See [`docs/CLOUDFLARE_R2_SETUP.md`](docs/CLOUDFLARE_R2_SETUP.md) for persistent disk, Cloudflare Proxy/SSL/WAF, and automated R2 backup/restore setup.
 
 ```sql
 -- Staff identities for Google sign-in (actual SQLite implementation).

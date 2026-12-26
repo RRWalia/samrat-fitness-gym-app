@@ -1,5 +1,6 @@
 const { db, logAudit } = require('../config/database');
 const { actorTypeForRole } = require('../auth/roles');
+const { gymToday, gymNowSql, addDaysYmd, addMonthsYmd, diffDaysYmd } = require('../utils/date');
 
 class AutomationService {
   /**
@@ -9,15 +10,17 @@ class AutomationService {
   static runDailyNoShowScan() {
     const settings = db.prepare('SELECT * FROM Settings ORDER BY id DESC LIMIT 1').get() || { no_show_threshold: 10 };
     const thresholdDays = settings.no_show_threshold || 10;
-    const now = new Date();
+    const todayYmd = gymToday();
+    const nowSql = gymNowSql();
+    const tomorrowYmd = addDaysYmd(todayYmd, 1);
 
-    // Fetch all active members
+    // Fetch active members whose active membership has not expired
     const activeMembers = db.prepare(`
       SELECT m.id, m.name, m.phone, m.email, m.risk_state, ms.expiry_date, ms.status as membership_status
       FROM Members m
       JOIN Memberships ms ON m.id = ms.member_id
-      WHERE m.status = 'Active' AND ms.status = 'Active'
-    `).all();
+      WHERE m.status = 'Active' AND ms.status = 'Active' AND ms.expiry_date >= ?
+    `).all(todayYmd);
 
     let newCasesCount = 0;
     const detectedCases = [];
@@ -37,18 +40,18 @@ class AutomationService {
 
     const createCase = db.prepare(`
       INSERT INTO NoShowCases (member_id, threshold_date, risk_days, owner_id, status, next_action_date)
-      VALUES (?, date('now', 'localtime'), ?, 1, 'Open', date('now', '+1 day', 'localtime'))
+      VALUES (?, ?, ?, 1, 'Open', ?)
     `);
 
     const updateMemberRisk = db.prepare(`
       UPDATE Members 
-      SET risk_state = ?, updated_at = datetime('now', 'localtime')
+      SET risk_state = ?, updated_at = ?
       WHERE id = ?
     `);
 
     const createNotification = db.prepare(`
       INSERT INTO Notifications (member_id, template, channel, message_content, scheduled_time, delivery_status)
-      VALUES (?, 'No-show Care Message', 'WhatsApp', ?, datetime('now', 'localtime'), 'Scheduled')
+      VALUES (?, 'No-show Care Message', 'WhatsApp', ?, ?, 'Scheduled')
     `);
 
     for (const member of activeMembers) {
@@ -56,13 +59,11 @@ class AutomationService {
       let daysAbsent = 0;
 
       if (lastAtt && lastAtt.check_in_time) {
-        const lastDate = new Date(lastAtt.check_in_time);
-        daysAbsent = Math.floor((now.getTime() - lastDate.getTime()) / (1000 * 60 * 60 * 24));
+        daysAbsent = Math.max(0, diffDaysYmd(todayYmd, String(lastAtt.check_in_time).slice(0, 10)));
       } else {
         // If no check-in recorded yet, calculate from join_date
         const joinMember = db.prepare('SELECT join_date FROM Members WHERE id = ?').get(member.id);
-        const joinDate = new Date(joinMember.join_date);
-        daysAbsent = Math.floor((now.getTime() - joinDate.getTime()) / (1000 * 60 * 60 * 24));
+        daysAbsent = Math.max(0, diffDaysYmd(todayYmd, String(joinMember.join_date).slice(0, 10)));
       }
 
       if (daysAbsent >= thresholdDays) {
@@ -70,12 +71,12 @@ class AutomationService {
         const riskLabel = `Risk-${daysAbsent}`;
 
         if (!existingCase) {
-          const res = createCase.run(member.id, daysAbsent);
-          updateMemberRisk.run(riskLabel, member.id);
+          const res = createCase.run(member.id, todayYmd, daysAbsent, tomorrowYmd);
+          updateMemberRisk.run(riskLabel, nowSql, member.id);
 
           // Queue No-Show Care notification
           const msg = `Hi ${member.name}, your last gym check-in was ${daysAbsent} days ago. Everything okay? If you need help with timing, pause, or trainer support, reply here to connect with Samrat Fitness.`;
-          createNotification.run(member.id, msg);
+          createNotification.run(member.id, msg, nowSql);
 
           logAudit(1, 'System', 'Open No-Show Case', 'NoShowCases', res.lastInsertRowid, null, {
             memberId: member.id,
@@ -93,8 +94,8 @@ class AutomationService {
           });
         } else {
           // Update risk days and state
-          db.prepare(`UPDATE NoShowCases SET risk_days = ?, updated_at = datetime('now', 'localtime') WHERE id = ?`).run(daysAbsent, existingCase.id);
-          updateMemberRisk.run(riskLabel, member.id);
+          db.prepare(`UPDATE NoShowCases SET risk_days = ?, updated_at = ? WHERE id = ?`).run(daysAbsent, nowSql, existingCase.id);
+          updateMemberRisk.run(riskLabel, nowSql, member.id);
         }
       }
     }
@@ -110,14 +111,18 @@ class AutomationService {
 
   /**
    * 2. Renewal Scan Engine
-   * Detects memberships expiring within configured reminder windows (14d, 7d, 3d, 0d)
+   * Detects memberships expiring on configured reminder windows (default: 14d, 7d, 3d, 0d)
    */
   static runRenewalScan() {
     const settings = db.prepare('SELECT * FROM Settings ORDER BY id DESC LIMIT 1').get() || { renewal_reminder_days: '[14, 7, 3, 0]' };
     let reminderDays = [14, 7, 3, 0];
     try {
-      reminderDays = JSON.parse(settings.renewal_reminder_days);
+      const parsed = JSON.parse(settings.renewal_reminder_days);
+      if (Array.isArray(parsed)) reminderDays = parsed.map(Number).filter(Number.isFinite);
     } catch (e) {}
+
+    const todayYmd = gymToday();
+    const nowSql = gymNowSql();
 
     const upcomingMemberships = db.prepare(`
       SELECT ms.id as membership_id, ms.member_id, ms.expiry_date, ms.status,
@@ -126,42 +131,41 @@ class AutomationService {
       FROM Memberships ms
       JOIN Members m ON ms.member_id = m.id
       JOIN Plans p ON ms.plan_id = p.id
-      WHERE ms.status = 'Active' AND m.status = 'Active'
-    `).all();
+      WHERE ms.status = 'Active' AND m.status = 'Active' AND ms.expiry_date >= ?
+    `).all(todayYmd);
 
-    const now = new Date();
     const remindersSent = [];
 
     const insertNotification = db.prepare(`
       INSERT INTO Notifications (member_id, template, channel, message_content, scheduled_time, delivery_status)
-      VALUES (?, 'Renewal Reminder', 'WhatsApp', ?, datetime('now', 'localtime'), 'Sent')
+      VALUES (?, 'Renewal Reminder', 'WhatsApp', ?, ?, 'Scheduled')
     `);
 
     for (const item of upcomingMemberships) {
-      const expDate = new Date(item.expiry_date);
-      const daysUntilExpiry = Math.ceil((expDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+      const daysUntilExpiry = diffDaysYmd(item.expiry_date, todayYmd);
 
-      if (reminderDays.includes(daysUntilExpiry) || (daysUntilExpiry <= 7 && daysUntilExpiry >= 0)) {
-        // Check if reminder was already sent today
+      if (reminderDays.includes(daysUntilExpiry)) {
+        // Check if reminder was already queued today (gym-local date)
         const existingToday = db.prepare(`
           SELECT id FROM Notifications
-          WHERE member_id = ? AND template = 'Renewal Reminder' AND date(created_at) = date('now', 'localtime')
-        `).get(item.member_id);
+          WHERE member_id = ? AND template = 'Renewal Reminder' AND substr(created_at, 1, 10) = ?
+        `).get(item.member_id, todayYmd);
 
         if (!existingToday) {
           const finalAmount = Math.max(0, item.base_price - item.discount);
           const msg = `Hi ${item.name}, your ${item.plan_name} membership expires in ${daysUntilExpiry} days (${item.expiry_date}). Renew today for ₹${finalAmount} with your loyalty discount!`;
-          insertNotification.run(item.member_id, msg);
+          insertNotification.run(item.member_id, msg, nowSql);
 
           remindersSent.push({
             memberId: item.member_id,
             name: item.name,
             plan: item.plan_name,
             expiryDate: item.expiry_date,
-            daysUntilExpiry
+            daysUntilExpiry,
+            deliveryStatus: 'Scheduled'
           });
 
-          logAudit(1, 'System', 'Send Renewal Reminder', 'Memberships', item.membership_id, null, {
+          logAudit(1, 'System', 'Schedule Renewal Reminder', 'Memberships', item.membership_id, null, {
             memberId: item.member_id,
             daysUntilExpiry,
             amount: finalAmount
@@ -192,12 +196,15 @@ class AutomationService {
       };
     }
 
+    const todayYmd = gymToday();
+    const nowSql = gymNowSql();
+
     const dbTx = db.transaction(() => {
       // 1. Record or update Payment
       const paymentRes = db.prepare(`
         INSERT INTO Payments (member_id, order_id, provider_reference, amount, status, verified_time)
-        VALUES (?, ?, ?, ?, 'Paid', datetime('now', 'localtime'))
-      `).run(memberId, orderId || null, providerReference, amount);
+        VALUES (?, ?, ?, ?, 'Paid', ?)
+      `).run(memberId, orderId || null, providerReference, amount, nowSql);
       const paymentId = paymentRes.lastInsertRowid;
 
       let fulfillmentDetails = {};
@@ -211,21 +218,15 @@ class AutomationService {
         let currentMembership = db.prepare('SELECT * FROM Memberships WHERE member_id = ? ORDER BY id DESC LIMIT 1').get(memberId);
 
         let newStartDate;
-        let baseDate;
-
-        if (currentMembership && currentMembership.status === 'Active' && new Date(currentMembership.expiry_date) > new Date()) {
+        if (currentMembership && currentMembership.status === 'Active' && String(currentMembership.expiry_date).slice(0, 10) > todayYmd) {
           // If current membership is still active, extend from existing expiry date
-          baseDate = new Date(currentMembership.expiry_date);
-          newStartDate = currentMembership.expiry_date;
+          newStartDate = String(currentMembership.expiry_date).slice(0, 10);
         } else {
-          // If expired or new, start from today
-          baseDate = new Date();
-          newStartDate = new Date().toISOString().split('T')[0];
+          // If expired or new, start from gym-local today
+          newStartDate = todayYmd;
         }
 
-        const newExpiryDateObj = new Date(baseDate);
-        newExpiryDateObj.setMonth(newExpiryDateObj.getMonth() + plan.duration_months);
-        const newExpiryDate = newExpiryDateObj.toISOString().split('T')[0];
+        const newExpiryDate = addMonthsYmd(newStartDate, plan.duration_months);
 
         // Create or update Membership
         const newMembershipRes = db.prepare(`
@@ -241,17 +242,17 @@ class AutomationService {
 
         // Update Member status to Active
         db.prepare(`
-          UPDATE Members SET status = 'Active', risk_state = 'Normal', updated_at = datetime('now', 'localtime')
+          UPDATE Members SET status = 'Active', risk_state = 'Normal', updated_at = ?
           WHERE id = ?
-        `).run(memberId);
+        `).run(nowSql, memberId);
 
-        // Send payment confirmation notification
+        // Queue payment confirmation notification (no outbound provider wired yet)
         const receiptLink = `/api/receipts/renewal/${paymentId}`;
         const msg = `✅ ₹${amount} payment received for ${plan.name}. Your membership is now active until ${newExpiryDate}. Receipt: ${receiptLink}`;
         db.prepare(`
           INSERT INTO Notifications (member_id, template, channel, message_content, scheduled_time, delivery_status)
-          VALUES (?, 'Payment Success', 'WhatsApp', ?, datetime('now', 'localtime'), 'Delivered')
-        `).run(memberId, msg);
+          VALUES (?, 'Payment Success', 'WhatsApp', ?, ?, 'Scheduled')
+        `).run(memberId, msg, nowSql);
 
         logAudit(staffId || null, staffId ? actorTypeForRole(staffRole) : 'System', 'Membership Renewal Payment', 'Memberships', newMembershipRes.lastInsertRowid, null, {
           memberId,
@@ -283,11 +284,14 @@ class AutomationService {
           VALUES (?, ?, ?, 1, ?, 0, ?, 'Active')
         `).run(memberId, addon.id, addon.trainer_id, amount, maxUsage);
 
+        // Link payment row to the newly created AddOnOrders row so receipts resolve item details.
+        db.prepare('UPDATE Payments SET order_id = ? WHERE id = ?').run(addonOrderRes.lastInsertRowid, paymentId);
+
         const msg = `✅ ₹${amount} payment received for ${addon.title}. You have access to ${maxUsage > 1 ? maxUsage + ' sessions' : 'your add-on package'}.`;
         db.prepare(`
           INSERT INTO Notifications (member_id, template, channel, message_content, scheduled_time, delivery_status)
-          VALUES (?, 'Add-on Purchase Success', 'WhatsApp', ?, datetime('now', 'localtime'), 'Delivered')
-        `).run(memberId, msg);
+          VALUES (?, 'Add-on Purchase Success', 'WhatsApp', ?, ?, 'Scheduled')
+        `).run(memberId, msg, nowSql);
 
         logAudit(staffId || null, staffId ? actorTypeForRole(staffRole) : 'System', 'Add-on Purchase Payment', 'AddOnOrders', addonOrderRes.lastInsertRowid, null, {
           memberId,
@@ -301,6 +305,7 @@ class AutomationService {
           addonTitle: addon.title,
           addonType: addon.type,
           capacity: maxUsage,
+          orderId: addonOrderRes.lastInsertRowid,
           receiptNumber: `REC-ADD-${paymentId}-${Date.now().toString().slice(-4)}`
         };
       }

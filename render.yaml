@@ -2,24 +2,47 @@ services:
   - type: web
     name: samrat-fitness-gym-app
     env: node
-    plan: free
+    plan: starter
     region: singapore # Closest low-latency region to India
     branch: main
     autoDeployTrigger: commit
     buildCommand: npm run build
     startCommand: npm start
     healthCheckPath: /api/health
+    disk:
+      name: samrat-gym-sqlite
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 10000
+      - key: DB_PATH
+        value: /var/data/gym.db
       - key: GYM_NAME
         value: "Samrat Fitness King"
       - key: TIMEZONE
         value: "Asia/Kolkata"
       - key: JWT_SECRET
         generateValue: true
+      - key: QR_TOKEN_SECRET
+        generateValue: true
+      # Set to "demo" only if intentionally testing simulated payments without a live gateway.
+      # In production, unverified synthetic renewals/add-ons are blocked unless PAYMENT_MODE=demo.
+      - key: PAYMENT_MODE
+        value: live
+      # Cloudflare R2 off-host SQLite backups (S3-compatible, zero egress)
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BACKUP_PREFIX
+        value: backups/sqlite
       # Sign in with Google (Web OAuth client ID). REQUIRED: Google is the only
       # sign-in method. Add the Render service origin to the client's
       # "Authorized JavaScript origins" in the Google Cloud console.

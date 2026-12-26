@@ -114,7 +114,7 @@ function initDatabase() {
       name TEXT NOT NULL,
       phone TEXT NOT NULL UNIQUE,
       email TEXT,
-      consent INTEGER DEFAULT 1,
+      consent INTEGER DEFAULT 0,
       join_date TEXT NOT NULL,
       status TEXT CHECK(status IN ('Active', 'Paused', 'Expired', 'Cancelled', 'Blocked')) DEFAULT 'Active',
       assigned_trainer_id INTEGER,

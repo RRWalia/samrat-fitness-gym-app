@@ -78,16 +78,16 @@ class DashboardController {
         ? Math.round((membersWithAddons / activeMembersCount) * 100) 
         : 0;
 
-      // 9. On-Time Renewal Rate
+      // 9. On-Time Renewal Rate (compares renewal date against the previous expiry / new start_date)
       const onTimeRenewals = db.prepare(`
         SELECT COUNT(*) as count FROM RenewalOrders ro
         JOIN Memberships ms ON ro.membership_id = ms.id
-        WHERE ro.status = 'Paid' AND ro.created_at <= ms.expiry_date
+        WHERE ro.status = 'Paid' AND substr(ro.created_at, 1, 10) <= ms.start_date
       `).get().count;
       const totalPaidRenewals = db.prepare(`SELECT COUNT(*) as count FROM RenewalOrders WHERE status = 'Paid'`).get().count;
       const onTimeRenewalRate = totalPaidRenewals > 0 
         ? Math.round((onTimeRenewals / totalPaidRenewals) * 100) 
-        : 85;
+        : 0;
 
       // 10. Data Quality Checks
       const dataAlerts = [];

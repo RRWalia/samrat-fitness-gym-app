@@ -86,9 +86,7 @@ test('Public member QR check-in', async (t) => {
   });
 
   await t.test('resolves an open no-show case on check-in', async () => {
-    const openBefore = db.prepare(`SELECT status FROM NoShowCases WHERE member_id = (SELECT id FROM Members WHERE phone = ?) ORDER BY id DESC LIMIT 1`).get(VIKRAM);
-    assert.equal(openBefore.status, 'Open');
-    // Vikram already checked in (digit-only) above; the case resolves on that first QR check-in.
+    // Vikram already checked in (digit-only) in the previous subtest; verify his open no-show case resolved.
     const resolved = db.prepare(`SELECT status FROM NoShowCases WHERE member_id = (SELECT id FROM Members WHERE phone = ?) ORDER BY id DESC LIMIT 1`).get(VIKRAM);
     assert.equal(resolved.status, 'Returned');
   });

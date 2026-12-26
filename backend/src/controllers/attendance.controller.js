@@ -15,17 +15,31 @@ const crypto = require('crypto');
 // covers the manual-entry flow while still limiting how long a screenshot of
 // the kiosk QR stays usable.
 const QR_WINDOW_MS = 120000;
+const EPHEMERAL_QR_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getQrSecret() {
+  return process.env.QR_TOKEN_SECRET || process.env.JWT_SECRET || EPHEMERAL_QR_SECRET;
+}
 
 function qrTokenForWindow(windowNumber) {
   const raw = `SAMRAT_GYM_${windowNumber}`;
-  return `SFK_${crypto.createHash('sha256').update(raw).digest('hex').substring(0, 16)}`;
+  const digest = crypto.createHmac('sha256', getQrSecret()).update(raw).digest('hex').substring(0, 24);
+  return `SFK_${digest}`;
+}
+
+function tokensMatch(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function isCurrentQrToken(token) {
   if (typeof token !== 'string') return false;
   const currentWindow = Math.floor(Date.now() / QR_WINDOW_MS);
   // Permit the immediately previous rotation to account for a scan at the boundary.
-  return token === qrTokenForWindow(currentWindow) || token === qrTokenForWindow(currentWindow - 1);
+  return tokensMatch(token, qrTokenForWindow(currentWindow)) || tokensMatch(token, qrTokenForWindow(currentWindow - 1));
 }
 
 class AttendanceController {

@@ -109,9 +109,17 @@ class RenewalsController {
         return res.status(404).json({ success: false, error: 'Member or active plan not found.' });
       }
 
+      if (process.env.NODE_ENV === 'production' && process.env.PAYMENT_MODE !== 'demo') {
+        return res.status(503).json({
+          success: false,
+          code: 'PAYMENT_GATEWAY_NOT_CONFIGURED',
+          error: 'Live payment verification is not configured. Connect a payment gateway webhook or set PAYMENT_MODE=demo for testing.'
+        });
+      }
+
       // Never trust a browser-supplied payable amount.
       const amount = Math.max(0, plan.base_price - (plan.discount || 0) - 200);
-      const providerReference = `RZP_REN_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+      const providerReference = `DEMO_REN_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 
       const result = AutomationService.processPaymentVerification({
         memberId: member_id,
@@ -125,7 +133,8 @@ class RenewalsController {
 
       return res.json({
         success: true,
-        message: 'Renewal processed successfully!',
+        simulated: true,
+        message: 'Renewal recorded in simulated demo mode.',
         data: result
       });
     } catch (err) {
