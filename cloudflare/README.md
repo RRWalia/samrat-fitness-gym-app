@@ -61,19 +61,14 @@ Cron triggers run automatically in UTC:
 npm test
 ```
 
-## Parity Notes (Before Cutting Over `main`)
-Implemented in this initial port:
-- Auth (`config`, `google`, `me`, `logout`, `logout-all`) with Web Crypto JWT + D1 `AuthSessions`
+## Parity Notes (Full API Parity)
+Implemented on `cloudflare-workers-d1`:
+- Auth (`config`, `google`, `me`, `profile/phone`, `logout`, `logout-all`) with Web Crypto JWT + D1 `AuthSessions`
 - Public HMAC-signed rotating QR check-in (`POST /api/public/member-checkin`)
-- Attendance (`qr-session`, `check-in`, `history`), rule-aware streaks (`Visit`/`Weekly`/`Calendar`)
+- Attendance (`qr-session`, `check-in`, `history`) & rule-aware streaks (`Visit`/`Weekly`/`Calendar`)
 - Red-list / No-Show scan (excluding expired memberships) & follow-ups
-- Members (`list`, `detail`, `create` with explicit `consent`, `pause/resume` with `freeze_dates` + expiry extension)
+- Members (`list`, `detail`, `profile` 360° with role redaction/heatmap/churn score, `create` with explicit `consent`, `pause/resume` with `freeze_dates` + expiry extension)
+- CSV bulk import (`sample`, `preview`, `import`) with `consent` default `0`, no overlapping active memberships, and payment ledger updates
 - Renewals (`expiring`, `scan`, `process` guarded by `PAYMENT_MODE=demo`), Add-on receipts (`Payments.order_id` linked)
-- Add-ons (`list`, `purchase` guarded by `PAYMENT_MODE=demo`, `active-orders`)
-- Dashboard (`stats`, `settings`, `audit-logs`), Plans, and Users (`list`, `create`)
-
-Still to port before replacing `main` if you actively use them:
-- Full CSV bulk import preview/commit (`/api/members/import*`)
-- Rich Member 360° profile (`/api/members/:id/profile`)
-- Add-on PT usage logging (`POST /api/addons/log-usage`) & user update (`PATCH /api/users/:id`)
-- Settings update (`PUT /api/dashboard/settings`) & profile phone update (`PATCH /api/auth/profile/phone`)
+- Add-ons (`list`, `purchase` guarded by `PAYMENT_MODE=demo`, `log-usage`, `active-orders`)
+- Dashboard (`stats`, `settings` GET/PUT, `audit-logs`), Plans, and Users (`list`, `create`, `patch` with session revocation on scope change)

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken } from '../src/lib/crypto.js';
 import { gymToday, addDaysYmd, addMonthsYmd, diffDaysYmd, isoWeekKey } from '../src/lib/date.js';
 import { nextStreakValue } from '../src/services/checkin.js';
+import { parseCsv } from '../src/services/csvImport.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -82,4 +83,12 @@ test('D1 initial schema SQL executes cleanly and defaults consent to 0', () => {
   const member = db.prepare("SELECT consent FROM Members WHERE phone = '+919999999999'").get();
   assert.equal(member.consent, 0);
   db.close();
+});
+
+test('CSV parser handles BOM, CRLF, and quoted fields with commas', () => {
+  const input = '\uFEFFname,phone,plan\r\n"Patel, Aarav",+91 98765 43210,"Monthly Gold"\r\n\r\n';
+  const rows = parseCsv(input);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[0], ['name', 'phone', 'plan']);
+  assert.deepEqual(rows[1], ['Patel, Aarav', '+91 98765 43210', 'Monthly Gold']);
 });

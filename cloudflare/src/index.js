@@ -13,6 +13,8 @@ import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurren
 import { logAudit, ensureOwnerBootstrap, verifyGoogleIdToken } from './lib/db.js';
 import { getSettings, recordAttendance } from './services/checkin.js';
 import { runDailyNoShowScan, runRenewalScan, processPaymentVerification } from './services/automation.js';
+import { buildSampleTemplateCsv, buildImportPreview, commitImport } from './services/csvImport.js';
+import { buildMemberProfile } from './services/memberProfile.js';
 
 export const app = new Hono();
 
@@ -157,6 +159,23 @@ app.post('/api/auth/google', async (c) => {
 
 app.get('/api/auth/me', requireAuth, (c) => {
   return c.json({ success: true, user: publicUser(c.get('user')) });
+});
+
+app.patch('/api/auth/profile/phone', requireAuth, async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => ({}));
+  const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const phone = rawPhone ? rawPhone.replace(/\s+/g, '') : null;
+  if (phone && phone.replace(/\D/g, '').length < 6) {
+    return c.json({ success: false, error: 'Enter a valid mobile number.' }, 400);
+  }
+  if (phone) {
+    const taken = await c.env.DB.prepare('SELECT id FROM Users WHERE phone = ? AND id != ?').bind(phone, user.id).first();
+    if (taken) return c.json({ success: false, error: 'That mobile number is already linked to another staff account.' }, 409);
+  }
+  await c.env.DB.prepare('UPDATE Users SET phone = ?, updated_at = ? WHERE id = ?').bind(phone, new Date().toISOString(), user.id).run();
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Update Own Phone', 'Users', user.id, { phone: user.phone }, { phone });
+  return c.json({ success: true, message: 'Phone number updated.', user: publicUser({ ...user, phone }) });
 });
 
 app.post('/api/auth/logout', requireAuth, async (c) => {
@@ -437,6 +456,51 @@ app.patch('/api/members/:id/status', fullAccess, async (c) => {
   return c.json({ success: true, message: `Member status updated to ${status}.`, extendedDays });
 });
 
+app.get('/api/members/import/sample', fullAccess, async (c) => {
+  const csv = await buildSampleTemplateCsv(c.env);
+  c.header('Content-Type', 'text/csv; charset=utf-8');
+  c.header('Content-Disposition', 'attachment; filename="samrat-members-template.csv"');
+  return c.body(csv);
+});
+
+app.post('/api/members/import/preview', fullAccess, async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const result = await buildImportPreview(c.env, body.csv || body.content, body.duplicateMode || 'update');
+    return c.json({ success: true, ...result });
+  } catch (err) {
+    return c.json({ success: false, error: err.message || 'Unable to preview CSV.' }, 400);
+  }
+});
+
+app.post('/api/members/import', fullAccess, async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const result = await commitImport(c.env, c.get('user'), body.csv || body.content, body.duplicateMode || 'update');
+    if (!result.ok) {
+      return c.json({
+        success: false,
+        error: 'No rows could be imported. Fix the reported issues and upload the file again.',
+        summary: result.summary,
+        issues: result.issues
+      }, 400);
+    }
+    return c.json({ success: true, message: 'Import complete.', summary: result.summary, affected: result.affected });
+  } catch (err) {
+    return c.json({ success: false, error: err.message || 'Unable to import CSV.' }, 400);
+  }
+});
+
+app.get('/api/members/:id/profile', memberLookupAccess, async (c) => {
+  const memberId = Number(c.req.param('id'));
+  if (!Number.isInteger(memberId) || memberId <= 0) {
+    return c.json({ success: false, error: 'Invalid member id.' }, 400);
+  }
+  const result = await buildMemberProfile(c.env, c.get('user'), memberId);
+  if (result.error) return c.json({ success: false, error: result.error }, result.status);
+  return c.json(result.payload, result.status);
+});
+
 app.get('/api/members/:id', memberLookupAccess, async (c) => {
   const memberId = Number(c.req.param('id'));
   const member = await c.env.DB.prepare('SELECT * FROM Members WHERE id = ?').bind(memberId).first();
@@ -551,6 +615,46 @@ app.post('/api/addons/purchase', fullAccess, async (c) => {
   });
   return c.json({ success: true, simulated: true, message: `Recorded simulated purchase for ${addon.title}.`, data: result });
 });
+app.post('/api/addons/log-usage', trainerAccess, async (c) => {
+  const user = c.get('user');
+  const { order_id, notes } = await c.req.json();
+  if (!order_id) return c.json({ success: false, error: 'order_id is required.' }, 400);
+  const order = await c.env.DB.prepare(`
+    SELECT ao.*, a.title AS addon_title, a.type AS addon_type, a.trainer_id AS addon_trainer_id,
+           m.name AS member_name, m.assigned_trainer_id
+    FROM AddOnOrders ao
+    JOIN AddOns a ON ao.addon_id = a.id
+    JOIN Members m ON ao.member_id = m.id
+    WHERE ao.id = ?
+  `).bind(order_id).first();
+  if (!order) return c.json({ success: false, error: 'PT package order not found.' }, 404);
+  if (user.role === ROLES.TRAINER) {
+    const assignedTrainerId = order.trainer_product_id || order.addon_trainer_id || order.assigned_trainer_id;
+    if (order.addon_type !== 'PT' || !user.trainerId || Number(assignedTrainerId) !== Number(user.trainerId)) {
+      return c.json({ success: false, error: 'This PT client is not assigned to your trainer account.', code: 'FORBIDDEN' }, 403);
+    }
+  }
+  if (order.addon_type !== 'PT') {
+    return c.json({ success: false, error: 'Session usage can only be logged for PT packages.' }, 400);
+  }
+  if (order.usage >= order.max_usage) {
+    return c.json({ success: false, error: 'All sessions in this package have already been used.' }, 400);
+  }
+  const newUsage = order.usage + 1;
+  const isCompleted = newUsage >= order.max_usage;
+  const newStatus = isCompleted ? 'Completed' : 'Active';
+  await c.env.DB.prepare('UPDATE AddOnOrders SET usage = ?, status = ? WHERE id = ?').bind(newUsage, newStatus, order_id).run();
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Log PT Session Usage', 'AddOnOrders', order_id,
+    { previousUsage: order.usage },
+    { newUsage, total: order.max_usage, member: order.member_name, notes: String(notes || 'PT workout completed').slice(0, 1000) });
+  return c.json({
+    success: true,
+    message: `Session logged (${newUsage}/${order.max_usage}).${isCompleted ? ' Package completed!' : ''}`,
+    usage: newUsage,
+    maxUsage: order.max_usage,
+    status: newStatus
+  });
+});
 app.get('/api/addons/active-orders', trainerAccess, async (c) => {
   const user = c.get('user');
   const query = user.role === ROLES.TRAINER
@@ -594,6 +698,48 @@ app.get('/api/dashboard/stats', async (c) => {
 });
 
 app.get('/api/dashboard/settings', async (c) => c.json({ success: true, data: await getSettings(c.env) }));
+app.put('/api/dashboard/settings', async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json();
+  const { gym_name, gym_address, gym_hours, no_show_threshold, streak_rule, renewal_reminder_days, duplicate_scan_window_minutes } = body;
+  if (gym_name !== undefined && (!String(gym_name).trim() || String(gym_name).length > 100)) {
+    return c.json({ success: false, error: 'Gym name must be between 1 and 100 characters.' }, 400);
+  }
+  if (no_show_threshold !== undefined && (!Number.isInteger(Number(no_show_threshold)) || Number(no_show_threshold) < 1 || Number(no_show_threshold) > 90)) {
+    return c.json({ success: false, error: 'No-show threshold must be between 1 and 90 days.' }, 400);
+  }
+  if (duplicate_scan_window_minutes !== undefined && (!Number.isInteger(Number(duplicate_scan_window_minutes)) || Number(duplicate_scan_window_minutes) < 1 || Number(duplicate_scan_window_minutes) > 240)) {
+    return c.json({ success: false, error: 'Duplicate scan window must be between 1 and 240 minutes.' }, 400);
+  }
+  if (streak_rule !== undefined && !['Visit', 'Weekly', 'Calendar'].includes(streak_rule)) {
+    return c.json({ success: false, error: 'Select a valid streak rule.' }, 400);
+  }
+  const reminderStr = renewal_reminder_days === undefined
+    ? null
+    : (typeof renewal_reminder_days === 'object' ? JSON.stringify(renewal_reminder_days) : String(renewal_reminder_days));
+  await c.env.DB.prepare(`
+    UPDATE Settings
+    SET gym_name = COALESCE(?, gym_name),
+        gym_address = COALESCE(?, gym_address),
+        gym_hours = COALESCE(?, gym_hours),
+        no_show_threshold = COALESCE(?, no_show_threshold),
+        streak_rule = COALESCE(?, streak_rule),
+        renewal_reminder_days = COALESCE(?, renewal_reminder_days),
+        duplicate_scan_window_minutes = COALESCE(?, duplicate_scan_window_minutes)
+    WHERE id = 1
+  `).bind(
+    gym_name ?? null,
+    gym_address ?? null,
+    gym_hours ?? null,
+    no_show_threshold ?? null,
+    streak_rule ?? null,
+    reminderStr,
+    duplicate_scan_window_minutes ?? null
+  ).run();
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Update Gym Settings', 'Settings', 1, null, body);
+  return c.json({ success: true, message: 'Settings updated successfully', data: await getSettings(c.env) });
+});
+
 app.get('/api/dashboard/audit-logs', async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM AuditLogs ORDER BY id DESC LIMIT 100').all();
   return c.json({ success: true, data: results || [] });
@@ -613,6 +759,60 @@ app.post('/api/users', async (c) => {
   const res = await c.env.DB.prepare('INSERT INTO Users (email, full_name, role, trainer_id, phone, active) VALUES (?, ?, ?, ?, ?, 1)')
     .bind(String(email).trim().toLowerCase(), String(full_name).trim(), role, trainer_id || null, phone || null).run();
   return c.json({ success: true, data: { id: res.meta?.last_row_id, email, fullName: full_name, role } }, 201);
+});
+app.patch('/api/users/:id', async (c) => {
+  const actor = c.get('user');
+  const userId = Number(c.req.param('id'));
+  const existing = await c.env.DB.prepare('SELECT * FROM Users WHERE id = ?').bind(userId).first();
+  if (!existing) return c.json({ success: false, error: 'Staff user not found.' }, 404);
+  const body = await c.req.json();
+
+  const fullName = body.fullName !== undefined ? String(body.fullName).trim() : (body.full_name !== undefined ? String(body.full_name).trim() : existing.full_name);
+  const role = body.role !== undefined ? String(body.role) : existing.role;
+  const active = body.active !== undefined ? Boolean(body.active) : Boolean(existing.active);
+  const trainerId = body.trainerId !== undefined ? (body.trainerId ? Number(body.trainerId) : null) : existing.trainer_id;
+  const email = body.email !== undefined ? (String(body.email).trim().toLowerCase() || null) : existing.email;
+  const phone = body.phone !== undefined ? (String(body.phone).trim().replace(/\s+/g, '') || null) : existing.phone;
+
+  if (!fullName || fullName.length > 100) return c.json({ success: false, error: 'Full name is required and must be under 100 characters.' }, 400);
+  if (!ALL_ROLES.includes(role)) return c.json({ success: false, error: 'Select a valid staff role.' }, 400);
+  if (userId === actor.id && !active) return c.json({ success: false, error: 'You cannot deactivate your own account.' }, 400);
+
+  if (existing.role === ROLES.OWNER && existing.active && (!active || role !== ROLES.OWNER)) {
+    const owners = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM Users WHERE role = 'owner' AND active = 1").first();
+    if ((owners?.count || 0) <= 1) return c.json({ success: false, error: 'At least one active owner account is required.' }, 400);
+  }
+  if (email && await c.env.DB.prepare('SELECT id FROM Users WHERE LOWER(email) = LOWER(?) AND id != ?').bind(email, userId).first()) {
+    return c.json({ success: false, error: 'That Gmail is already registered to another staff account.' }, 409);
+  }
+  if (phone && await c.env.DB.prepare('SELECT id FROM Users WHERE phone = ? AND id != ?').bind(phone, userId).first()) {
+    return c.json({ success: false, error: 'That mobile number is already linked to another staff account.' }, 409);
+  }
+
+  const emailChanged = (existing.email ?? null) !== email;
+  const scopeChanged = existing.role !== role || Number(existing.trainer_id || 0) !== Number(trainerId || 0) || Boolean(existing.active) !== active || emailChanged;
+  const nowIso = new Date().toISOString();
+
+  await c.env.DB.prepare(`
+    UPDATE Users
+    SET email = ?, google_sub = CASE WHEN ? = 1 THEN NULL ELSE google_sub END,
+        full_name = ?, role = ?, trainer_id = ?, phone = ?, active = ?,
+        token_version = token_version + ?, updated_at = ?
+    WHERE id = ?
+  `).bind(email, emailChanged ? 1 : 0, fullName, role, trainerId, phone, active ? 1 : 0, scopeChanged ? 1 : 0, nowIso, userId).run();
+
+  if (scopeChanged) {
+    await c.env.DB.prepare('UPDATE AuthSessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?').bind(nowIso, userId).run();
+  }
+  await logAudit(c.env, actor.id, actorTypeForRole(actor.role), 'Update Staff User', 'Users', userId,
+    { email: existing.email, role: existing.role, active: Boolean(existing.active) },
+    { email, role, active, sessionsRevoked: scopeChanged });
+  const updated = await c.env.DB.prepare('SELECT id, email, full_name, role, trainer_id, phone, active, last_login_at FROM Users WHERE id = ?').bind(userId).first();
+  return c.json({
+    success: true,
+    message: scopeChanged ? 'Staff access updated; existing sessions were revoked.' : 'Staff access updated.',
+    data: publicUser(updated)
+  });
 });
 
 app.all('/api/*', (c) => c.json({ success: false, error: 'API route not found.', code: 'NOT_FOUND' }, 404));
