@@ -9,7 +9,7 @@ import {
   validateRoleSelection
 } from './lib/roles.js';
 import { gymToday, gymNowSql, addDaysYmd, addMonthsYmd, diffDaysYmd } from './lib/date.js';
-import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken } from './lib/crypto.js';
+import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken, portalTokenFor, verifyPortalToken } from './lib/crypto.js';
 import { logAudit, ensureOwnerBootstrap, verifyGoogleIdToken } from './lib/db.js';
 import { getSettings, recordAttendance } from './services/checkin.js';
 import { runDailyNoShowScan, runRenewalScan, processPaymentVerification } from './services/automation.js';
@@ -425,6 +425,21 @@ app.post('/api/members', fullAccess, async (c) => {
   return c.json({ success: true, message: 'Member registered successfully.', data: { memberId, name, phone, planName: plan.name, expiryDate, consent: consentValue } }, 201);
 });
 
+// Freeze the member's currently active membership (used by staff pause and by
+// member-portal freeze approvals). Opens a freeze interval today; the expiry
+// extends by the frozen days when the membership is resumed.
+async function freezeActiveMembership(env, memberId, todayYmd) {
+  const activeMs = await env.DB.prepare(
+    "SELECT * FROM Memberships WHERE member_id = ? AND status = 'Active' ORDER BY expiry_date DESC, id DESC LIMIT 1"
+  ).bind(memberId).first();
+  if (!activeMs) return false;
+  let intervals = [];
+  try { const p = JSON.parse(activeMs.freeze_dates || '[]'); if (Array.isArray(p)) intervals = p; } catch {}
+  intervals.push({ pausedAt: todayYmd, resumedAt: null });
+  await env.DB.prepare("UPDATE Memberships SET status = 'Frozen', freeze_dates = ? WHERE id = ?").bind(JSON.stringify(intervals), activeMs.id).run();
+  return true;
+}
+
 app.patch('/api/members/:id/status', fullAccess, async (c) => {
   const user = c.get('user');
   const memberId = Number(c.req.param('id'));
@@ -441,15 +456,7 @@ app.patch('/api/members/:id/status', fullAccess, async (c) => {
 
   let extendedDays = 0;
   if (status === 'Paused') {
-    const activeMs = await c.env.DB.prepare(
-      "SELECT * FROM Memberships WHERE member_id = ? AND status = 'Active' ORDER BY expiry_date DESC, id DESC LIMIT 1"
-    ).bind(memberId).first();
-    if (activeMs) {
-      let intervals = [];
-      try { const p = JSON.parse(activeMs.freeze_dates || '[]'); if (Array.isArray(p)) intervals = p; } catch {}
-      intervals.push({ pausedAt: todayYmd, resumedAt: null });
-      await c.env.DB.prepare("UPDATE Memberships SET status = 'Frozen', freeze_dates = ? WHERE id = ?").bind(JSON.stringify(intervals), activeMs.id).run();
-    }
+    await freezeActiveMembership(c.env, memberId, todayYmd);
   } else if (status === 'Active') {
     const frozenMs = await c.env.DB.prepare(
       "SELECT * FROM Memberships WHERE member_id = ? AND status = 'Frozen' ORDER BY expiry_date DESC, id DESC LIMIT 1"
@@ -470,6 +477,159 @@ app.patch('/api/members/:id/status', fullAccess, async (c) => {
   }
   await logAudit(c.env, user.id, actorTypeForRole(user.role), `Update Member Status to ${status}`, 'Members', memberId, { previous: member.status }, { new: status, reason, extendedDays });
   return c.json({ success: true, message: `Member status updated to ${status}.`, extendedDays });
+});
+
+// ---------- Member Portal (magic-link) ----------
+const PORTAL_LINK_TTL_DAYS = 30;
+
+// Staff: mint a fresh magic-link for one member (share via WhatsApp).
+app.get('/api/members/:id/portal-link', fullAccess, async (c) => {
+  if (!c.env.MEMBER_PORTAL_SECRET) {
+    return c.json({ success: false, error: 'Member portal is not configured (missing MEMBER_PORTAL_SECRET).' }, 503);
+  }
+  const user = c.get('user');
+  const memberId = Number(c.req.param('id'));
+  const member = await c.env.DB.prepare('SELECT id, name, status FROM Members WHERE id = ?').bind(memberId).first();
+  if (!member) return c.json({ success: false, error: 'Member not found.' }, 404);
+  const token = await portalTokenFor(c.env, memberId, PORTAL_LINK_TTL_DAYS);
+  const origin = new URL(c.req.url).origin;
+  const url = `${origin}/member?token=${token}`;
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Generate Member Portal Link', 'Members', memberId, null, { ttlDays: PORTAL_LINK_TTL_DAYS });
+  return c.json({
+    success: true,
+    url,
+    expiresAt: new Date(Date.now() + PORTAL_LINK_TTL_DAYS * 86400000).toISOString(),
+    whatsappText: `Hi ${member.name}! Here is your Samrat Fitness King member page — check your plan, receipts and gym timings, and request a freeze: ${url} (link valid ${PORTAL_LINK_TTL_DAYS} days).`
+  });
+});
+
+// Staff: this member's portal requests (freeze requests newest/pending first).
+app.get('/api/members/:id/portal-requests', fullAccess, async (c) => {
+  const memberId = Number(c.req.param('id'));
+  const rows = await c.env.DB.prepare(
+    "SELECT id, request_type, start_date, days, reason, status, created_at, reviewed_at FROM MemberPortalRequests WHERE member_id = ? ORDER BY (status = 'Pending') DESC, id DESC LIMIT 20"
+  ).bind(memberId).all();
+  return c.json({ success: true, requests: rows.results || [] });
+});
+
+// Staff: approve or reject a member-submitted freeze request. Approving freezes
+// the membership from today (the requested start_date is advisory); the expiry
+// extends automatically when the membership is resumed.
+app.post('/api/portal/freeze-requests/:id/review', fullAccess, async (c) => {
+  const user = c.get('user');
+  const requestId = Number(c.req.param('id'));
+  const body = await c.req.json().catch(() => ({}));
+  const action = body.action;
+  if (!['approve', 'reject'].includes(action)) {
+    return c.json({ success: false, error: 'Action must be approve or reject.' }, 400);
+  }
+  const request = await c.env.DB.prepare(
+    "SELECT * FROM MemberPortalRequests WHERE id = ? AND status = 'Pending'"
+  ).bind(requestId).first();
+  if (!request) return c.json({ success: false, error: 'Request not found or already reviewed.' }, 404);
+
+  const nowSql = gymNowSql(c.env);
+  if (action === 'reject') {
+    await c.env.DB.prepare("UPDATE MemberPortalRequests SET status = 'Rejected', reviewed_at = ?, reviewed_by = ? WHERE id = ?")
+      .bind(nowSql, user.id, requestId).run();
+    await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Reject Member Freeze Request', 'MemberPortalRequests', requestId, { status: 'Pending' }, { status: 'Rejected' });
+    return c.json({ success: true, message: 'Freeze request rejected.' });
+  }
+
+  const todayYmd = gymToday(c.env);
+  await c.env.DB.prepare('UPDATE Members SET status = ?, risk_state = ?, updated_at = ? WHERE id = ?')
+    .bind('Paused', 'Paused', nowSql, request.member_id).run();
+  const frozen = await freezeActiveMembership(c.env, request.member_id, todayYmd);
+  await c.env.DB.prepare("UPDATE MemberPortalRequests SET status = 'Approved', reviewed_at = ?, reviewed_by = ? WHERE id = ?")
+    .bind(nowSql, user.id, requestId).run();
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Approve Member Freeze Request', 'MemberPortalRequests', requestId, { status: 'Pending' }, { status: 'Approved', membershipFrozen: frozen, startDate: request.start_date, days: request.days });
+  return c.json({ success: true, message: frozen
+    ? 'Approved — membership frozen from today. Expiry extends automatically when resumed.'
+    : 'Approved — but no active membership was found to freeze.' });
+});
+
+// Resolve the member behind a portal token, or null when the token is invalid,
+// expired, or the membership can no longer be shown (blocked/cancelled/deleted).
+async function portalMemberForToken(c) {
+  const data = await verifyPortalToken(c.env, c.req.param('token'));
+  if (!data) return null;
+  const member = await c.env.DB.prepare('SELECT id, name, status FROM Members WHERE id = ?').bind(data.mid).first();
+  if (!member || ['Blocked', 'Cancelled'].includes(member.status)) return null;
+  return member;
+}
+
+// Public (token-authenticated): the member's own plan, receipts and gym info.
+app.get('/api/member-portal/:token', async (c) => {
+  if (!c.env.MEMBER_PORTAL_SECRET) {
+    return c.json({ success: false, error: 'Member portal is not configured.' }, 503);
+  }
+  const member = await portalMemberForToken(c);
+  if (!member) {
+    return c.json({ success: false, error: 'This member link is invalid or has expired. Please ask the front desk for a fresh link.', code: 'PORTAL_LINK_INVALID' }, 403);
+  }
+  const membership = await c.env.DB.prepare(
+    'SELECT m.id, m.start_date, m.expiry_date, m.status, m.freeze_dates, p.name AS plan_name FROM Memberships m JOIN Plans p ON p.id = m.plan_id WHERE m.member_id = ? ORDER BY m.expiry_date DESC, m.id DESC LIMIT 1'
+  ).bind(member.id).first();
+  const payments = await c.env.DB.prepare(
+    'SELECT amount, status, created_at, verified_time FROM Payments WHERE member_id = ? ORDER BY id DESC LIMIT 10'
+  ).bind(member.id).all();
+  const streak = await c.env.DB.prepare('SELECT rule_type, current_value, best_value FROM Streaks WHERE member_id = ?').bind(member.id).first();
+  const settings = await c.env.DB.prepare('SELECT gym_name, gym_address, gym_hours FROM Settings LIMIT 1').first();
+  const pendingRequest = await c.env.DB.prepare(
+    "SELECT id, start_date, days, created_at FROM MemberPortalRequests WHERE member_id = ? AND status = 'Pending' ORDER BY id DESC LIMIT 1"
+  ).bind(member.id).first();
+
+  return c.json({
+    success: true,
+    member: { name: member.name, status: member.status },
+    membership: membership || null,
+    payments: payments.results || [],
+    streak: streak || null,
+    settings: settings || null,
+    pendingFreezeRequest: pendingRequest || null
+  });
+});
+
+// Public (token-authenticated): submit a freeze request for staff review.
+app.post('/api/member-portal/:token/freeze-request', async (c) => {
+  if (!c.env.MEMBER_PORTAL_SECRET) {
+    return c.json({ success: false, error: 'Member portal is not configured.' }, 503);
+  }
+  const member = await portalMemberForToken(c);
+  if (!member) {
+    return c.json({ success: false, error: 'This member link is invalid or has expired.', code: 'PORTAL_LINK_INVALID' }, 403);
+  }
+  const body = await c.req.json().catch(() => ({}));
+  const days = Number(body.days);
+  const startDate = String(body.startDate || '').trim();
+  const reason = String(body.reason || '').trim().slice(0, 300);
+  if (!Number.isInteger(days) || days < 1 || days > 90) {
+    return c.json({ success: false, error: 'Freeze length must be between 1 and 90 days.' }, 400);
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+    return c.json({ success: false, error: 'Choose a valid start date.' }, 400);
+  }
+  const todayYmd = gymToday(c.env);
+  if (startDate < todayYmd) {
+    return c.json({ success: false, error: 'The freeze start date cannot be in the past.' }, 400);
+  }
+  const membership = await c.env.DB.prepare(
+    "SELECT id FROM Memberships WHERE member_id = ? AND status = 'Active' ORDER BY expiry_date DESC, id DESC LIMIT 1"
+  ).bind(member.id).first();
+  if (!membership) {
+    return c.json({ success: false, error: 'A freeze needs an active membership. Please visit the front desk.' }, 409);
+  }
+  const existing = await c.env.DB.prepare(
+    "SELECT id FROM MemberPortalRequests WHERE member_id = ? AND status = 'Pending' LIMIT 1"
+  ).bind(member.id).first();
+  if (existing) {
+    return c.json({ success: false, error: 'You already have a pending freeze request.' }, 409);
+  }
+  const ins = await c.env.DB.prepare(
+    "INSERT INTO MemberPortalRequests (member_id, request_type, start_date, days, reason) VALUES (?, 'Freeze', ?, ?, ?)"
+  ).bind(member.id, startDate, days, reason || null).run();
+  await logAudit(c.env, null, 'Member', 'Submit Freeze Request', 'MemberPortalRequests', ins.meta?.last_row_id, null, { memberId: member.id, startDate, days });
+  return c.json({ success: true, message: 'Freeze request submitted — the front desk will review it shortly.' });
 });
 
 app.get('/api/members/import/sample', fullAccess, async (c) => {

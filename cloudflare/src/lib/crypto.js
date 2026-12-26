@@ -115,3 +115,41 @@ export async function isCurrentQrToken(env, token, nowMs = Date.now()) {
   const previous = await qrTokenForWindow(env, currentWindow - 1);
   return timingSafeEqualStr(token, current) || timingSafeEqualStr(token, previous);
 }
+
+// ---- Member portal magic-link tokens (SFKMP_) ----
+// Stateless HMAC tokens: payload is { mid, exp } (member id + expiry epoch
+// seconds). Signed with MEMBER_PORTAL_SECRET so links cannot be forged or
+// enumerated. Links are valid for a fixed TTL from generation.
+
+export const PORTAL_TOKEN_PREFIX = 'SFKMP_';
+
+export async function portalTokenFor(env, memberId, ttlDays = 30) {
+  const secret = env?.MEMBER_PORTAL_SECRET;
+  if (!secret) {
+    throw new Error('MEMBER_PORTAL_SECRET must be configured.');
+  }
+  const ttl = Math.round(Number(ttlDays));
+  const exp = Math.floor(Date.now() / 1000) + (Number.isFinite(ttl) ? Math.min(365, ttl) : 30) * 86400;
+  const payload = bytesToBase64Url(encoder.encode(JSON.stringify({ mid: Number(memberId), exp })));
+  const sig = (await hmacSha256Hex(secret, `SFKMP_${payload}`)).slice(0, 40);
+  return `SFKMP_${payload}.${sig}`;
+}
+
+export async function verifyPortalToken(env, token) {
+  const secret = env?.MEMBER_PORTAL_SECRET;
+  if (!secret || typeof token !== 'string' || !token.startsWith('SFKMP_')) return null;
+  const dot = token.indexOf('.', PORTAL_TOKEN_PREFIX.length);
+  if (dot === -1) return null;
+  const payload = token.slice(PORTAL_TOKEN_PREFIX.length, dot);
+  const sig = token.slice(dot + 1);
+  const expected = (await hmacSha256Hex(secret, `SFKMP_${payload}`)).slice(0, 40);
+  if (!timingSafeEqualStr(sig, expected)) return null;
+  try {
+    const data = JSON.parse(decoder.decode(base64UrlToBytes(payload)));
+    if (!Number.isInteger(data?.mid) || data.mid <= 0) return null;
+    if (typeof data.exp !== 'number' || data.exp < Math.floor(Date.now() / 1000)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}

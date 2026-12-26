@@ -3,9 +3,9 @@ import {
   X, Flame, Calendar, CreditCard, AlertTriangle, TrendingDown,
   Clock, Activity, Award, ShoppingBag, Receipt, Phone, Mail,
   UserCheck, Timer, BarChart3, ShieldAlert, Sparkles, ArrowRight,
-  CheckCircle2, Eye
+  CheckCircle2, Eye, MessageCircle, Link2, Copy, Snowflake
 } from 'lucide-react';
-import { fetchMemberProfile } from '../api';
+import { fetchMemberProfile, fetchMemberPortalLink, fetchMemberPortalRequests, reviewFreezeRequest } from '../api';
 
 function formatCurrency(amount) {
   if (amount === null || amount === undefined) return '—';
@@ -120,6 +120,156 @@ function Heatmap({ data }) {
           <span>More</span>
         </div>
       </div>
+    </div>
+  );
+}
+
+function PortalCard({ memberId, memberPhone, memberName }) {
+  const [busy, setBusy] = useState(false);
+  const [link, setLink] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
+  const [requests, setRequests] = useState([]);
+
+  const loadRequests = () => {
+    fetchMemberPortalRequests(memberId)
+      .then((res) => { if (res.success) setRequests(res.requests || []); })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadRequests();
+  }, [memberId]);
+
+  const generate = async () => {
+    setBusy(true);
+    setError('');
+    setCopied(false);
+    try {
+      const res = await fetchMemberPortalLink(memberId);
+      if (res.success) setLink(res);
+      else setError(res.error || 'Could not create the portal link.');
+    } catch {
+      setError('Network error.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const sendWhatsApp = () => {
+    if (!link) return;
+    const digits = String(memberPhone || '').replace(/\D/g, '');
+    window.open(`https://wa.me/${digits}?text=${encodeURIComponent(link.whatsappText)}`, '_blank', 'noopener');
+  };
+
+  const copyLink = async () => {
+    if (!link?.url) return;
+    try {
+      await navigator.clipboard.writeText(link.url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch { /* clipboard unavailable */ }
+  };
+
+  const review = async (id, action) => {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await reviewFreezeRequest(id, action);
+      if (!res.success) setError(res.error || 'Could not update the request.');
+      loadRequests();
+    } catch {
+      setError('Network error.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pending = requests.filter((r) => r.status === 'Pending');
+  const older = requests.filter((r) => r.status !== 'Pending');
+
+  return (
+    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4">
+      <div className="flex items-center justify-between mb-3">
+        <h4 className="text-xs font-bold text-white flex items-center gap-2">
+          <Link2 className="w-4 h-4 text-sky-400" />
+          Member Portal
+        </h4>
+        <span className="text-[10px] text-slate-500">magic link · 30 days</span>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {!link ? (
+          <button
+            onClick={generate}
+            disabled={busy}
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            <Link2 className="w-3.5 h-3.5" /> Create portal link
+          </button>
+        ) : (
+          <>
+            <button
+              onClick={sendWhatsApp}
+              disabled={busy}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <MessageCircle className="w-3.5 h-3.5" /> Send on WhatsApp
+            </button>
+            <button
+              onClick={copyLink}
+              disabled={busy}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <Copy className="w-3.5 h-3.5" /> {copied ? 'Copied!' : 'Copy link'}
+            </button>
+          </>
+        )}
+      </div>
+
+      {link && (
+        <p className="mt-2 break-all rounded-lg bg-slate-900/70 border border-slate-800 p-2 text-[10px] font-mono text-slate-400">
+          {link.url}
+        </p>
+      )}
+
+      {pending.length > 0 && (
+        <div className="mt-3 space-y-2">
+          {pending.map((r) => (
+            <div key={r.id} className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+              <p className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                <Snowflake className="w-3.5 h-3.5" /> Freeze request · {r.days} day{r.days === 1 ? '' : 's'} from {r.start_date}
+              </p>
+              {r.reason && <p className="mt-1 text-[11px] text-slate-300">“{r.reason}”</p>}
+              <p className="mt-1 text-[10px] text-slate-500">Requested {formatDate(r.created_at)} · {memberName}</p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  onClick={() => review(r.id, 'approve')}
+                  disabled={busy}
+                  className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-[11px] font-bold transition-colors disabled:opacity-50"
+                >
+                  Approve & freeze
+                </button>
+                <button
+                  onClick={() => review(r.id, 'reject')}
+                  disabled={busy}
+                  className="px-3 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/30 text-[11px] font-bold transition-colors disabled:opacity-50"
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {older.length > 0 && (
+        <p className="mt-2 text-[10px] text-slate-500">
+          {older.length} earlier request{older.length === 1 ? '' : 's'} ({older.map((r) => r.status).join(', ')}).
+        </p>
+      )}
+
+      {error && <p className="mt-2 text-[11px] text-red-300">{error}</p>}
     </div>
   );
 }
@@ -296,6 +446,9 @@ export default function Member360Drawer({ memberId, onClose, onRenewal, onFollow
               ) : (
                 <div className="bg-slate-800/60 border border-slate-700 rounded-2xl p-4 text-xs text-slate-400">No active membership found.</div>
               )}
+
+              {/* Member portal (magic link) */}
+              <PortalCard memberId={profile.member.id} memberPhone={profile.member.phone} memberName={profile.member.name} />
 
               {/* No-show banner */}
               {profile.noShow?.openCase && (

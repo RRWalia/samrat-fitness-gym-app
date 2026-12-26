@@ -132,7 +132,7 @@ export default function OwnerDashboard({ onSwitchToMember, currentUser }) {
     try {
       const res = await triggerRenewalScan();
       if (res.success) {
-        showToast(`✅ Renewal Engine: ${res.remindersSentCount} reminders dispatched.`);
+        showToast(`📋 Renewal Engine: ${res.remindersSentCount} renewal reminders queued as WhatsApp drafts — open and send them to members.`);
         loadAllData();
       }
     } catch {

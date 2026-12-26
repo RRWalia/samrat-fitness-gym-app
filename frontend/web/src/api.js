@@ -297,3 +297,34 @@ export async function createStaffUser(data) {
 export async function updateStaffUser(id, data) {
   return apiRequest(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(data) });
 }
+
+// ---- Member portal (magic-link) ----
+// Public token endpoints (no staff session): the token in the URL is the credential.
+export async function fetchMemberPortal(token) {
+  return apiRequest(`/member-portal/${encodeURIComponent(token)}`, { auth: false, suppressAuthEvent: true });
+}
+
+export async function submitFreezeRequest(token, data) {
+  return apiRequest(`/member-portal/${encodeURIComponent(token)}/freeze-request`, {
+    method: 'POST',
+    auth: false,
+    suppressAuthEvent: true,
+    body: JSON.stringify(data)
+  });
+}
+
+// Staff endpoints for managing the portal from the Member 360° drawer.
+export async function fetchMemberPortalLink(memberId) {
+  return apiRequest(`/members/${memberId}/portal-link`);
+}
+
+export async function fetchMemberPortalRequests(memberId) {
+  return apiRequest(`/members/${memberId}/portal-requests`);
+}
+
+export async function reviewFreezeRequest(requestId, action) {
+  return apiRequest(`/portal/freeze-requests/${requestId}/review`, {
+    method: 'POST',
+    body: JSON.stringify({ action })
+  });
+}
