@@ -221,6 +221,16 @@ export async function fetchAttendanceHistory(params = {}) {
   return apiRequest(`/attendance/history${query ? `?${query}` : ''}`);
 }
 
+// Walk-in visitors (front desk): free trials (2 per phone lifetime) and paid
+// day passes. Amounts are rupees; the server stores integral paise.
+export async function fetchWalkIns() {
+  return apiRequest('/walk-ins');
+}
+
+export async function recordWalkIn(data) {
+  return apiRequest('/walk-ins', { method: 'POST', body: JSON.stringify(data) });
+}
+
 // Public, unauthenticated member QR check-in. The landing page at
 // /member-checkin calls this with the scanned token and the member's phone.
 export async function memberCheckIn({ token, phone }) {
@@ -229,6 +239,25 @@ export async function memberCheckIn({ token, phone }) {
     auth: false,
     suppressAuthEvent: true,
     body: JSON.stringify({ token, phone })
+  });
+}
+
+// Public, kiosk-gated self-registration: the plan catalog for the form, then
+// the registration itself (creates the member, an active membership and a
+// pending payment record, and checks the new member in).
+export async function fetchRegistrationOptions(token) {
+  return apiRequest(`/public/registration-options?token=${encodeURIComponent(token)}`, {
+    auth: false,
+    suppressAuthEvent: true
+  });
+}
+
+export async function memberSelfRegister(data) {
+  return apiRequest('/public/member-register', {
+    method: 'POST',
+    auth: false,
+    suppressAuthEvent: true,
+    body: JSON.stringify(data)
   });
 }
 

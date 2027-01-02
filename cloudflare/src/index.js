@@ -9,8 +9,10 @@ import {
   validateRoleSelection
 } from './lib/roles.js';
 import { gymToday, gymNowSql, addDaysYmd, addMonthsYmd, diffDaysYmd } from './lib/date.js';
-import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, qrTokenForWindow, isCurrentQrToken, portalTokenFor, verifyPortalToken } from './lib/crypto.js';
+import { QR_WINDOW_MS, sha256Hex, signJwt, verifyJwt, timingSafeEqualStr, qrTokenForWindow, isCurrentQrToken, portalTokenFor, verifyPortalToken } from './lib/crypto.js';
 import { logAudit, ensureOwnerBootstrap, verifyGoogleIdToken } from './lib/db.js';
+import { paiseToRupees } from './lib/money.js';
+import { checkRateLimit } from './lib/rateLimit.js';
 import { getSettings, recordAttendance } from './services/checkin.js';
 import { runDailyNoShowScan, runRenewalScan, processPaymentVerification } from './services/automation.js';
 import { buildSampleTemplateCsv, buildImportPreview, commitImport, summarizeRows, previewIssues, ROW_PREVIEW_LIMIT, MAX_CSV_ROWS } from './services/csvImport.js';
@@ -216,6 +218,15 @@ app.post('/api/public/member-checkin', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const token = typeof body.token === 'string' ? body.token : '';
     const phone = typeof body.phone === 'string' ? body.phone.replace(/\s+/g, '').trim() : '';
+    const digits = phone.replace(/\D/g, '');
+
+    // Rate limits (public endpoint): 30/hour per IP, then 5/hour per phone.
+    const clientIp = (c.req.header('cf-connecting-ip') || '').trim() || 'unknown';
+    const ipLimit = await checkRateLimit(c.env, `checkin:ip:${clientIp}`, 30, 3600);
+    if (!ipLimit.allowed) {
+      c.header('Retry-After', String(ipLimit.retryAfterSeconds));
+      return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+    }
 
     if (!(await isCurrentQrToken(c.env, token))) {
       return c.json({ success: false, error: 'This QR code is invalid or has expired. Please scan the current kiosk code at the front desk.' }, 400);
@@ -224,12 +235,22 @@ app.post('/api/public/member-checkin', async (c) => {
       return c.json({ success: false, error: 'Please enter your registered mobile number to check in.' }, 400);
     }
 
-    const digits = phone.replace(/\D/g, '');
+    const phoneLimit = await checkRateLimit(c.env, `checkin:phone:${digits}`, 5, 3600);
+    if (!phoneLimit.allowed) {
+      c.header('Retry-After', String(phoneLimit.retryAfterSeconds));
+      return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+    }
+
+    // Members type their number by hand, so match normalized digits in either
+    // form: a stored "+919812345678" must be found when the member types
+    // "9812345678", and a bare 10-digit stored number when they type the
+    // +91-prefixed form.
+    const typedDigits = digits.startsWith('91') && digits.length === 12 ? [digits, digits.slice(2)] : [digits, `91${digits}`];
     const member = await c.env.DB.prepare(
-      `SELECT * FROM Members WHERE REPLACE(REPLACE(phone, ' ', ''), '+', '') = ? LIMIT 1`
-    ).bind(digits).first();
+      `SELECT * FROM Members WHERE REPLACE(REPLACE(phone, ' ', ''), '+', '') IN (?, ?) LIMIT 1`
+    ).bind(typedDigits[0], typedDigits[1]).first();
     if (!member) {
-      return c.json({ success: false, error: 'No member found with this mobile number. Please check the number or visit the front desk.' }, 404);
+      return c.json({ success: false, error: 'No member found with this mobile number. Please check the number or visit the front desk.', needsRegistration: true }, 404);
     }
     if (member.status === 'Blocked' || member.status === 'Cancelled') {
       return c.json({ success: false, error: `Member access is ${member.status}. Please contact the front desk.` }, 403);
@@ -241,11 +262,12 @@ app.post('/api/public/member-checkin', async (c) => {
       ORDER BY expiry_date DESC LIMIT 1
     `).bind(member.id, todayYmd).first();
     if (!activeMs) {
+      // Deliberately does NOT echo memberId/memberName: this endpoint is
+      // anonymous, and those fields would let anyone with a phone number
+      // confirm a member's identity or membership status.
       return c.json({
         success: false,
         error: 'Membership is expired or inactive. Please renew to check in via QR.',
-        memberId: member.id,
-        memberName: member.name,
         needsRenewal: true
       }, 400);
     }
@@ -284,6 +306,160 @@ app.post('/api/public/member-checkin', async (c) => {
   } catch (err) {
     console.error('Public check-in error:', err);
     return c.json({ success: false, error: 'Unable to process check-in.' }, 500);
+  }
+});
+
+// ---------- Public Member Self-Registration (kiosk QR gated) ----------
+// A member scans the front-desk kiosk QR and can register themselves when
+// their number is unknown: name, mobile, optional email, plan, WhatsApp
+// consent. Creates Member + Streaks + Active membership + a PENDING payment
+// record (no gateway is wired; the front desk collects cash/UPI in person),
+// then checks the new member in immediately. Already-registered numbers are
+// pointed back to the check-in flow.
+
+function normalizePhoneInput(rawPhone) {
+  // Mirrors backend/src/auth/phone.js normalizePhone(): +E.164-ish form,
+  // bare 10-digit Indian mobiles get the +91 prefix.
+  const cleaned = String(rawPhone || '').replace(/[^0-9+]/g, '');
+  if (!cleaned) return null;
+  const hasPlus = cleaned.startsWith('+');
+  const digits = cleaned.replace(/\+/g, '');
+  if (!/^[0-9]+$/.test(digits) || digits.length < 7 || digits.length > 15) return null;
+  if (!hasPlus) {
+    if (digits.length === 10) return `+91${digits}`;
+    if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
+  }
+  return `+${digits}`;
+}
+
+app.get('/api/public/registration-options', async (c) => {
+  const token = c.req.query('token') || '';
+  if (!(await isCurrentQrToken(c.env, token))) {
+    return c.json({ success: false, error: 'This QR code is invalid or has expired. Please scan the current kiosk code at the front desk.' }, 400);
+  }
+  const clientIp = (c.req.header('cf-connecting-ip') || '').trim() || 'unknown';
+  const limit = await checkRateLimit(c.env, `regopt:ip:${clientIp}`, 30, 3600);
+  if (!limit.allowed) {
+    c.header('Retry-After', String(limit.retryAfterSeconds));
+    return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+  }
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, duration_months, base_price, discount, benefits FROM Plans WHERE active = 1 ORDER BY duration_months ASC'
+  ).all();
+  const plans = (results || []).map((p) => ({
+    id: p.id,
+    name: p.name,
+    durationMonths: p.duration_months,
+    amount: paiseToRupees(Math.max(0, p.base_price - (p.discount || 0))),
+    benefits: p.benefits
+  }));
+  return c.json({ success: true, plans });
+});
+
+app.post('/api/public/member-register', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const token = typeof body.token === 'string' ? body.token : '';
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+    const phone = normalizePhoneInput(body.phone);
+    const email = typeof body.email === 'string' && body.email.trim() ? body.email.trim().slice(0, 200) : null;
+    const planId = Number(body.plan_id);
+    const consent = body.consent === true || body.consent === 1 || body.consent === '1' ? 1 : 0;
+
+    if (!(await isCurrentQrToken(c.env, token))) {
+      return c.json({ success: false, error: 'This QR code is invalid or has expired. Please scan the current kiosk code at the front desk.' }, 400);
+    }
+
+    const clientIp = (c.req.header('cf-connecting-ip') || '').trim() || 'unknown';
+    const limit = await checkRateLimit(c.env, `register:ip:${clientIp}`, 10, 3600);
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSeconds));
+      return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+    }
+
+    if (!name) {
+      return c.json({ success: false, error: 'Please enter your full name.' }, 400);
+    }
+    if (!phone) {
+      return c.json({ success: false, error: 'Please enter a valid mobile number (7–15 digits).' }, 400);
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return c.json({ success: false, error: 'That email address does not look right. Leave it blank or fix it.' }, 400);
+    }
+    if (!planId || !Number.isInteger(planId)) {
+      return c.json({ success: false, error: 'Please choose a membership plan.' }, 400);
+    }
+
+    // Already registered? Send them to the check-in flow instead.
+    // Digit-suffix tolerant: stored "+919812345678" must match a member typing
+    // "9812345678" and vice versa.
+    const typedDigits = phone.replace(/\D/g, '');
+    const candidates = typedDigits.startsWith('91') && typedDigits.length === 12
+      ? [typedDigits, typedDigits.slice(2)]
+      : [typedDigits, `91${typedDigits}`];
+    const existing = await c.env.DB.prepare(
+      `SELECT id FROM Members WHERE REPLACE(REPLACE(phone, ' ', ''), '+', '') IN (?, ?) LIMIT 1`
+    ).bind(candidates[0], candidates[1]).first();
+    if (existing) {
+      return c.json({ success: false, alreadyRegistered: true, error: 'This mobile number is already registered. Please check in with it instead.' }, 409);
+    }
+
+    const plan = await c.env.DB.prepare('SELECT * FROM Plans WHERE id = ? AND active = 1').bind(planId).first();
+    if (!plan) {
+      return c.json({ success: false, error: 'That plan is not available. Please ask at the front desk.' }, 400);
+    }
+
+    const todayYmd = gymToday(c.env);
+    const nowSql = gymNowSql(c.env);
+    const expiryDate = addMonthsYmd(todayYmd, plan.duration_months);
+    const amount = Math.max(0, plan.base_price - (plan.discount || 0)); // integral paise
+
+    const memRes = await c.env.DB.prepare(`
+      INSERT INTO Members (name, phone, email, consent, join_date, status, risk_state, assigned_trainer_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'Active', 'Normal', NULL, ?, ?)
+    `).bind(name, phone, email, consent, todayYmd, nowSql, nowSql).run();
+    const memberId = memRes.meta?.last_row_id;
+
+    const msRes = await c.env.DB.prepare(`
+      INSERT INTO Memberships (member_id, plan_id, start_date, expiry_date, status, renewal_source)
+      VALUES (?, ?, ?, ?, 'Active', 'Self_Registration')
+    `).bind(memberId, plan.id, todayYmd, expiryDate).run();
+
+    // No Streaks row here: recordAttendance() creates it at current=1/best=1
+    // for the registration check-in. Pre-inserting 0/0 would keep the streak
+    // at 0 (same-week rule counts the row as already counted).
+    await c.env.DB.prepare(`
+      INSERT INTO Payments (member_id, order_id, provider_reference, amount, status, created_at)
+      VALUES (?, ?, ?, ?, 'Pending', ?)
+    `).bind(memberId, msRes.meta?.last_row_id, `SELFREG_${Date.now()}`, amount, nowSql).run();
+
+    await logAudit(c.env, memberId, 'Member', 'Member Self Registration', 'Members', memberId, null, {
+      memberId, name, phone, planName: plan.name, amountDue: paiseToRupees(amount), validTill: expiryDate
+    });
+
+    const result = await recordAttendance(c.env, {
+      member: { id: memberId, name, phone, status: 'Active' },
+      source: 'QR',
+      qrSession: token,
+      actorId: memberId,
+      actorType: 'Member',
+      staffActorId: null
+    });
+
+    return c.json({
+      success: true,
+      message: `Welcome to Samrat Fitness King, ${name}! 🎉`,
+      ...result,
+      membership: {
+        planName: plan.name,
+        startDate: todayYmd,
+        validTill: expiryDate,
+        amountDue: paiseToRupees(amount)
+      }
+    });
+  } catch (err) {
+    console.error('Public member registration error:', err);
+    return c.json({ success: false, error: 'Unable to complete registration right now. Please try again or visit the front desk.' }, 500);
   }
 });
 
@@ -528,7 +704,12 @@ app.post('/api/red-list/follow-up', async (c) => {
 // Plans
 app.get('/api/plans', requireAuth, fullAccess, async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM Plans WHERE active = 1 ORDER BY duration_months ASC').all();
-  return c.json({ success: true, count: (results || []).length, data: results || [] });
+  const data = (results || []).map((p) => ({
+    ...p,
+    base_price: paiseToRupees(p.base_price),
+    discount: paiseToRupees(p.discount || 0)
+  }));
+  return c.json({ success: true, count: data.length, data });
 });
 
 // Members
@@ -620,23 +801,25 @@ app.post('/api/members', fullAccess, async (c) => {
     return c.json({ success: false, error: 'Phone number already registered.' }, 409);
   }
   const consentValue = consent === true || consent === 1 || consent === '1' ? 1 : 0;
+  const nowSql = gymNowSql(c.env);
   const memRes = await c.env.DB.prepare(`
-    INSERT INTO Members (name, phone, email, consent, join_date, status, risk_state, assigned_trainer_id)
-    VALUES (?, ?, ?, ?, ?, 'Active', 'Normal', ?)
-  `).bind(String(name).trim(), String(phone).trim(), email ? String(email).trim() : null, consentValue, joinDate, assigned_trainer_id || null).run();
+    INSERT INTO Members (name, phone, email, consent, join_date, status, risk_state, assigned_trainer_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'Active', 'Normal', ?, ?, ?)
+  `).bind(String(name).trim(), String(phone).trim(), email ? String(email).trim() : null, consentValue, joinDate, assigned_trainer_id || null, nowSql, nowSql).run();
   const memberId = memRes.meta?.last_row_id;
   const expiryDate = addMonthsYmd(joinDate, plan.duration_months);
   const msRes = await c.env.DB.prepare(`
     INSERT INTO Memberships (member_id, plan_id, start_date, expiry_date, status, renewal_source)
     VALUES (?, ?, ?, ?, 'Active', 'New_Registration')
   `).bind(memberId, plan.id, joinDate, expiryDate).run();
+  // Money columns hold integral paise; the audit payload reports rupees.
   const amount = Math.max(0, plan.base_price - (plan.discount || 0));
   await c.env.DB.batch([
     c.env.DB.prepare('INSERT INTO Streaks (member_id, rule_type, target, current_value, best_value, last_update) VALUES (?, ?, 4, 0, 0, ?)').bind(memberId, 'Weekly', joinDate),
-    c.env.DB.prepare("INSERT INTO Payments (member_id, order_id, provider_reference, amount, status, verified_time) VALUES (?, ?, ?, ?, 'Paid', ?)")
-      .bind(memberId, msRes.meta?.last_row_id, `REG_${Date.now()}`, amount, gymNowSql(c.env))
+    c.env.DB.prepare("INSERT INTO Payments (member_id, order_id, provider_reference, amount, status, verified_time, created_at) VALUES (?, ?, ?, ?, 'Paid', ?, ?)")
+      .bind(memberId, msRes.meta?.last_row_id, `REG_${Date.now()}`, amount, gymNowSql(c.env), nowSql)
   ]);
-  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Register New Member', 'Members', memberId, null, { name, phone, planName: plan.name, amount, expiryDate, consent: consentValue });
+  await logAudit(c.env, user.id, actorTypeForRole(user.role), 'Register New Member', 'Members', memberId, null, { name, phone, planName: plan.name, amount: paiseToRupees(amount), expiryDate, consent: consentValue });
   return c.json({ success: true, message: 'Member registered successfully.', data: { memberId, name, phone, planName: plan.name, expiryDate, consent: consentValue } }, 201);
 });
 
@@ -765,9 +948,16 @@ app.post('/api/portal/freeze-requests/:id/review', fullAccess, async (c) => {
 
 // Resolve the member behind a portal token, or null when the token is invalid,
 // expired, or the membership can no longer be shown (blocked/cancelled/deleted).
+// Also applies the public-endpoint rate limit (per member id, before any other
+// DB work); a rate-limited caller is signalled via { rateLimited: true }.
 async function portalMemberForToken(c) {
   const data = await verifyPortalToken(c.env, c.req.param('token'));
   if (!data) return null;
+  const limit = await checkRateLimit(c.env, `portal:mid:${data.mid}`, 20, 3600);
+  if (!limit.allowed) {
+    c.header('Retry-After', String(limit.retryAfterSeconds));
+    return { rateLimited: true };
+  }
   const member = await c.env.DB.prepare('SELECT id, name, status FROM Members WHERE id = ?').bind(data.mid).first();
   if (!member || ['Blocked', 'Cancelled'].includes(member.status)) return null;
   return member;
@@ -779,6 +969,9 @@ app.get('/api/member-portal/:token', async (c) => {
     return c.json({ success: false, error: 'Member portal is not configured.' }, 503);
   }
   const member = await portalMemberForToken(c);
+  if (member && member.rateLimited) {
+    return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+  }
   if (!member) {
     return c.json({ success: false, error: 'This member link is invalid or has expired. Please ask the front desk for a fresh link.', code: 'PORTAL_LINK_INVALID' }, 403);
   }
@@ -798,7 +991,7 @@ app.get('/api/member-portal/:token', async (c) => {
     success: true,
     member: { name: member.name, status: member.status },
     membership: membership || null,
-    payments: payments.results || [],
+    payments: (payments.results || []).map((p) => ({ ...p, amount: paiseToRupees(p.amount) })),
     streak: streak || null,
     settings: settings || null,
     pendingFreezeRequest: pendingRequest || null
@@ -811,6 +1004,9 @@ app.post('/api/member-portal/:token/freeze-request', async (c) => {
     return c.json({ success: false, error: 'Member portal is not configured.' }, 503);
   }
   const member = await portalMemberForToken(c);
+  if (member && member.rateLimited) {
+    return c.json({ success: false, error: 'Too many attempts. Please try again in a few minutes.' }, 429);
+  }
   if (!member) {
     return c.json({ success: false, error: 'This member link is invalid or has expired.', code: 'PORTAL_LINK_INVALID' }, 403);
   }
@@ -1014,9 +1210,9 @@ app.get('/api/members/:id', memberLookupAccess, async (c) => {
     accessScope: 'full',
     data: {
       ...member,
-      memberships: msRes.results || [],
+      memberships: (msRes.results || []).map((row) => ({ ...row, base_price: paiseToRupees(row.base_price) })),
       attendance,
-      addOns: addOnsRes.results || [],
+      addOns: (addOnsRes.results || []).map((row) => ({ ...row, price: paiseToRupees(row.price), amount: paiseToRupees(row.amount) })),
       noShowCases: noShowRes.results || [],
       notifications: notificationsRes.results || []
     }
@@ -1059,7 +1255,13 @@ app.get('/api/renewals/expiring', async (c) => {
   query += ' ORDER BY ms.expiry_date ASC ';
 
   const { results } = await c.env.DB.prepare(query).bind(...params).all();
-  return c.json({ success: true, count: (results || []).length, data: results || [] });
+  // Money columns are integral paise; rows report integral rupees (Express shape).
+  const data = (results || []).map((row) => ({
+    ...row,
+    base_price: paiseToRupees(row.base_price),
+    discount: paiseToRupees(row.discount || 0)
+  }));
+  return c.json({ success: true, count: data.length, data });
 });
 
 app.get('/api/renewals/offers/:memberId', async (c) => {
@@ -1079,18 +1281,18 @@ app.get('/api/renewals/offers/:memberId', async (c) => {
   `).bind(memberId).first() || null;
 
   const offers = (plans || []).map((p) => {
-    // Loyalty discount: ₹200 extra discount for renewing members
+    // Loyalty discount: ₹200 extra discount for renewing members. DB money is
+    // integral paise; the API returns integral rupees (Express shape).
     const loyaltyBonus = 200;
-    const totalDiscount = (p.discount || 0) + loyaltyBonus;
-    const finalPayable = Math.max(0, p.base_price - totalDiscount);
+    const finalPayable = Math.max(0, p.base_price - (p.discount || 0) - loyaltyBonus * 100);
     return {
       planId: p.id,
       name: p.name,
       durationMonths: p.duration_months,
-      basePrice: p.base_price,
-      standardDiscount: p.discount,
+      basePrice: paiseToRupees(p.base_price),
+      standardDiscount: paiseToRupees(p.discount || 0),
       loyaltyBonus,
-      finalPayable,
+      finalPayable: paiseToRupees(finalPayable),
       benefits: p.benefits
     };
   });
@@ -1121,8 +1323,9 @@ app.post('/api/renewals/process', async (c) => {
     return c.json({ success: false, code: 'PAYMENT_GATEWAY_NOT_CONFIGURED', error: 'Live payment verification is not configured. Connect a payment gateway webhook or set PAYMENT_MODE=demo for testing.' }, 503);
   }
 
-  // Never trust a browser-supplied payable amount.
-  const amount = Math.max(0, plan.base_price - (plan.discount || 0) - 200);
+  // Never trust a browser-supplied payable amount. DB money is integral paise
+  // (₹200 loyalty bonus = 20000 paise).
+  const amount = Math.max(0, plan.base_price - (plan.discount || 0) - 20000);
   const result = await processPaymentVerification(c.env, {
     memberId: member_id,
     orderType: 'RENEWAL',
@@ -1132,7 +1335,7 @@ app.post('/api/renewals/process', async (c) => {
     staffId: user.id,
     staffRole: user.role
   });
-  return c.json({ success: true, simulated: true, message: 'Renewal recorded in simulated demo mode.', data: result });
+  return c.json({ success: true, simulated: true, message: 'Renewal recorded in simulated demo mode.', data: { ...result, amount: paiseToRupees(result.amount) } });
 });
 
 app.get('/api/receipts/renewal/:paymentId', requireAuth, fullAccess, async (c) => {
@@ -1156,7 +1359,7 @@ app.get('/api/receipts/renewal/:paymentId', requireAuth, fullAccess, async (c) =
     receipt: {
       receiptNumber: `REC-${payment.id}-${String(payment.created_at || gymToday(c.env)).slice(0, 4)}`,
       paymentDate: payment.verified_time || payment.created_at,
-      amount: payment.amount,
+      amount: paiseToRupees(payment.amount),
       status: payment.status,
       providerReference: payment.provider_reference,
       member: { name: payment.member_name, phone: payment.member_phone, email: payment.member_email },
@@ -1174,7 +1377,8 @@ app.get('/api/receipts/renewal/:paymentId', requireAuth, fullAccess, async (c) =
 app.use('/api/addons*', requireAuth);
 app.get('/api/addons', fullAccess, async (c) => {
   const { results } = await c.env.DB.prepare('SELECT * FROM AddOns WHERE active = 1 ORDER BY type ASC, price DESC').all();
-  return c.json({ success: true, count: (results || []).length, data: results || [] });
+  const data = (results || []).map((a) => ({ ...a, price: paiseToRupees(a.price) }));
+  return c.json({ success: true, count: data.length, data });
 });
 app.post('/api/addons/purchase', fullAccess, async (c) => {
   const user = c.get('user');
@@ -1193,7 +1397,7 @@ app.post('/api/addons/purchase', fullAccess, async (c) => {
     staffId: user.id,
     staffRole: user.role
   });
-  return c.json({ success: true, simulated: true, message: `Recorded simulated purchase for ${addon.title}.`, data: result });
+  return c.json({ success: true, simulated: true, message: `Recorded simulated purchase for ${addon.title}.`, data: { ...result, amount: paiseToRupees(result.amount) } });
 });
 app.post('/api/addons/log-usage', trainerAccess, async (c) => {
   const user = c.get('user');
@@ -1249,6 +1453,95 @@ app.get('/api/addons/active-orders', trainerAccess, async (c) => {
       `);
   const { results } = await query.all();
   return c.json({ success: true, count: (results || []).length, data: results || [] });
+});
+
+// ---------- Walk-ins (free trials + paid day passes) ----------
+// Staff-recorded walk-ins, mirroring Fitness360's FreeTrialVisit: FREE_TRIAL
+// is free with a lifetime cap of 2 per phone; DAY_PASS records whatever amount
+// was collected at the counter. Money: API rupees in/out, DB integral paise.
+app.use('/api/walk-ins*', requireAuth);
+app.get('/api/walk-ins', attendanceAccess, async (c) => {
+  const date = c.req.query('date');
+  const safeLimit = Math.min(200, Math.max(1, Number(c.req.query('limit')) || 50));
+  let query = 'SELECT id, kind, name, phone, visit_date, amount, notes, created_by, created_at FROM WalkInVisits';
+  const params = [];
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date || '')) {
+    query += ' WHERE visit_date = ?';
+    params.push(date);
+  }
+  query += ' ORDER BY id DESC LIMIT ?';
+  params.push(safeLimit);
+
+  const { results } = await c.env.DB.prepare(query).bind(...params).all();
+  const data = (results || []).map((row) => ({ ...row, amount: paiseToRupees(row.amount) }));
+  return c.json({ success: true, count: data.length, data });
+});
+
+app.post('/api/walk-ins', attendanceAccess, async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => ({}));
+  const kind = body.kind;
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+  const phone = normalizePhoneInput(body.phone);
+  const notes = typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 300) : null;
+
+  if (!['FREE_TRIAL', 'DAY_PASS'].includes(kind)) {
+    return c.json({ success: false, error: 'kind must be FREE_TRIAL or DAY_PASS.' }, 400);
+  }
+  if (!name) {
+    return c.json({ success: false, error: "Please enter the visitor's name." }, 400);
+  }
+  if (!phone) {
+    return c.json({ success: false, error: 'Please enter a valid mobile number (7–15 digits).' }, 400);
+  }
+
+  const todayYmd = gymToday(c.env);
+  let amountPaise = 0;
+  if (kind === 'DAY_PASS') {
+    const rupees = Number(body.amount);
+    if (!Number.isFinite(rupees) || rupees < 0) {
+      return c.json({ success: false, error: 'Day pass amount must be a number (₹).' }, 400);
+    }
+    amountPaise = Math.round(rupees * 100);
+  }
+
+  // Digit-suffix tolerant phone match (same convention as the kiosk check-in):
+  // stored "+919812345678" and typed "9812345678" must hit the same counter.
+  const digits = phone.replace(/\D/g, '');
+  const candidates = digits.startsWith('91') && digits.length === 12 ? [digits, digits.slice(2)] : [digits, `91${digits}`];
+
+  let trialsUsed = 0;
+  if (kind === 'FREE_TRIAL') {
+    const used = await c.env.DB.prepare(`
+      SELECT COUNT(*) AS count FROM WalkInVisits
+      WHERE kind = 'FREE_TRIAL' AND (
+        REPLACE(REPLACE(phone, ' ', ''), '+', '') IN (?, ?) OR phone IN (?, ?)
+      )
+    `).bind(candidates[0], candidates[1], phone, `+${digits}`).first();
+    trialsUsed = used?.count || 0;
+    if (trialsUsed >= 2) {
+      return c.json({ success: false, error: 'This number has already used its 2 free trials. Offer a day pass instead.' }, 409);
+    }
+  }
+
+  const res = await c.env.DB.prepare(`
+    INSERT INTO WalkInVisits (kind, name, phone, visit_date, amount, notes, created_by, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(kind, name, phone, todayYmd, amountPaise, notes, user.id, gymNowSql(c.env)).run();
+
+  await logAudit(c.env, user.id, actorTypeForRole(user.role),
+    kind === 'FREE_TRIAL' ? 'Walk-in Free Trial' : 'Walk-in Day Pass',
+    'WalkInVisits', res.meta?.last_row_id || 0, null,
+    { name, phone, kind, amountRupees: paiseToRupees(amountPaise) });
+
+  return c.json({
+    success: true,
+    message: kind === 'FREE_TRIAL'
+      ? `Free trial recorded for ${name}.`
+      : `Day pass recorded for ${name} (₹${paiseToRupees(amountPaise)}).`,
+    freeTrialsLeft: kind === 'FREE_TRIAL' ? 2 - (trialsUsed + 1) : undefined,
+    visit: { id: res.meta?.last_row_id, kind, name, phone, visit_date: todayYmd, amount: paiseToRupees(amountPaise), notes }
+  }, 201);
 });
 
 // Dashboard
@@ -1343,9 +1636,9 @@ app.get('/api/dashboard/stats', async (c) => {
       returnedCasesCount,
       recoveryRate, // Target: >50%
       renewalsDue7dCount: renewalsDue7d?.count || 0,
-      renewalRevenueThisMonth: renewalRevenue?.total || 0,
+      renewalRevenueThisMonth: paiseToRupees(renewalRevenue?.total || 0),
       onTimeRenewalRate, // Target: >80%
-      addonRevenueThisMonth: addonRevenue?.total || 0,
+      addonRevenueThisMonth: paiseToRupees(addonRevenue?.total || 0),
       addonConversionRate, // Target: >20%
       dataAlerts,
       attendanceTrend: attendanceTrendRes.results || []
@@ -1358,13 +1651,15 @@ app.get('/api/dashboard/daily-summary', async (c) => {
   const today = new Date().toISOString().split('T')[0];
   const todayYmd = gymToday(c.env);
 
-  const [todayCheckins, newNoShow, followUpsDone, renewalsCollected, addonSold, tomorrowPt] = await Promise.all([
+  const [todayCheckins, newNoShow, followUpsDone, renewalsCollected, addonSold, tomorrowPt, walkInsToday, dayPassCollected] = await Promise.all([
     c.env.DB.prepare('SELECT COUNT(DISTINCT member_id) as count FROM Attendance WHERE substr(check_in_time, 1, 10) = ?').bind(todayYmd).first(),
     c.env.DB.prepare('SELECT COUNT(*) as count FROM NoShowCases WHERE substr(created_at, 1, 10) = ?').bind(todayYmd).first(),
     c.env.DB.prepare('SELECT COUNT(*) as count FROM FollowUps WHERE substr(timestamp, 1, 10) = ?').bind(todayYmd).first(),
     c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM RenewalOrders WHERE status = 'Paid' AND substr(created_at, 1, 10) = ?").bind(todayYmd).first(),
     c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM AddOnOrders WHERE status IN ('Paid', 'Active') AND substr(created_at, 1, 10) = ?").bind(todayYmd).first(),
-    c.env.DB.prepare('SELECT COUNT(*) as count FROM AddOnOrders WHERE status = \'Active\' AND usage < max_usage').first()
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM AddOnOrders WHERE status = \'Active\' AND usage < max_usage').first(),
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM WalkInVisits WHERE visit_date = ?").bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM WalkInVisits WHERE visit_date = ? AND kind = 'DAY_PASS'").bind(todayYmd).first()
   ]);
 
   return c.json({
@@ -1374,9 +1669,11 @@ app.get('/api/dashboard/daily-summary', async (c) => {
     todayCheckins: todayCheckins?.count || 0,
     newNoShow: newNoShow?.count || 0,
     followUpsDone: followUpsDone?.count || 0,
-    renewalsCollected: renewalsCollected?.total || 0,
-    addonSold: addonSold?.total || 0,
-    tomorrowPtCount: tomorrowPt?.count || 0
+    renewalsCollected: paiseToRupees(renewalsCollected?.total || 0),
+    addonSold: paiseToRupees(addonSold?.total || 0),
+    tomorrowPtCount: tomorrowPt?.count || 0,
+    walkInsToday: walkInsToday?.count || 0,
+    dayPassCollected: paiseToRupees(dayPassCollected?.total || 0)
   });
 });
 
@@ -1498,9 +1795,136 @@ app.patch('/api/users/:id', async (c) => {
   });
 });
 
-app.all('/api/*', (c) => c.json({ success: false, error: 'API route not found.', code: 'NOT_FOUND' }, 404));
+// ---------- Automation hooks (free stack: Google Apps Script / Sheets) ----------
+// n8n-free automation surface for the owner's Google Sheet. Apps Script polls
+// these with the shared secret (header X-Hook-Secret or ?secret=) and handles
+// the Sheets mirror + daily Gmail report; WhatsApp delivery stays one-tap
+// wa.me (Meta charges for business-initiated template messages).
+function hookSecretOk(c) {
+  const expected = c.env.AUTOMATION_HOOK_SECRET;
+  if (!expected) return false; // hooks stay disabled until the secret is set
+  const provided = c.req.header('X-Hook-Secret') || c.req.query('secret') || '';
+  return timingSafeEqualStr(provided, expected);
+}
+
+app.get('/api/hooks/new-members', async (c) => {
+  if (!hookSecretOk(c)) return c.json({ success: false, error: 'Invalid hook secret.' }, 401);
+  // Accepts an ISO datetime or YYYY-MM-DD; defaults to the last 24h.
+  let since = c.req.query('since') || '';
+  if (!/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/.test(since)) {
+    since = gymNowSql(c.env, new Date(Date.now() - 86400000));
+  }
+  const { results } = await c.env.DB.prepare(`
+    SELECT m.id, m.name, m.phone, m.email, m.join_date, m.status, m.created_at,
+           p.name AS plan_name, p.duration_months, ms.start_date, ms.expiry_date, ms.status AS membership_status
+    FROM Members m
+    LEFT JOIN Memberships ms ON ms.id = (
+      SELECT inner_ms.id FROM Memberships inner_ms
+      WHERE inner_ms.member_id = m.id
+      ORDER BY inner_ms.id DESC LIMIT 1
+    )
+    LEFT JOIN Plans p ON p.id = ms.plan_id
+    WHERE m.created_at > ?
+    ORDER BY m.id ASC
+  `).bind(since).all();
+  return c.json({ success: true, since, count: (results || []).length, members: results || [] });
+});
+
+app.get('/api/hooks/expiring', async (c) => {
+  if (!hookSecretOk(c)) return c.json({ success: false, error: 'Invalid hook secret.' }, 401);
+  const days = Math.min(30, Math.max(0, Number.parseInt(c.req.query('days'), 10) || 3));
+  const todayYmd = gymToday(c.env);
+  const { results } = await c.env.DB.prepare(`
+    SELECT ms.id as membership_id, ms.member_id, ms.expiry_date,
+           m.name, m.phone, p.name AS plan_name, p.base_price, p.discount
+    FROM Memberships ms
+    JOIN Members m ON ms.member_id = m.id
+    JOIN Plans p ON ms.plan_id = p.id
+    WHERE ms.status = 'Active' AND m.status = 'Active' AND ms.expiry_date >= ? AND ms.expiry_date <= ?
+    ORDER BY ms.expiry_date ASC
+  `).bind(todayYmd, addDaysYmd(todayYmd, days)).all();
+
+  const members = (results || []).map((row) => {
+    const daysToExpiry = diffDaysYmd(row.expiry_date, todayYmd);
+    const renewalRupees = paiseToRupees(Math.max(0, row.base_price - (row.discount || 0)));
+    const digits = String(row.phone || '').replace(/\D/g, '');
+    const message = `Hi ${row.name}, your ${row.plan_name} membership at Samrat Fitness King expires in ${daysToExpiry} day(s) (${row.expiry_date}). Renew today for ₹${renewalRupees} with your ₹200 loyalty discount!`;
+    return {
+      membership_id: row.membership_id,
+      member_id: row.member_id,
+      name: row.name,
+      phone: row.phone,
+      wa_digits: digits,
+      plan_name: row.plan_name,
+      expiry_date: row.expiry_date,
+      days_to_expiry: daysToExpiry,
+      renewal_rupees: renewalRupees,
+      reminder_message: message,
+      wa_me_link: `https://wa.me/${digits}?text=${encodeURIComponent(message)}`
+    };
+  });
+  return c.json({ success: true, days, count: members.length, members });
+});
+
+app.get('/api/hooks/daily-report', async (c) => {
+  if (!hookSecretOk(c)) return c.json({ success: false, error: 'Invalid hook secret.' }, 401);
+  const todayYmd = gymToday(c.env);
+
+  const [todayCheckins, newNoShow, followUpsDone, renewalsCollected, addonSold] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(DISTINCT member_id) as count FROM Attendance WHERE substr(check_in_time, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM NoShowCases WHERE substr(created_at, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM FollowUps WHERE substr(timestamp, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM RenewalOrders WHERE status = 'Paid' AND substr(created_at, 1, 10) = ?").bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COALESCE(SUM(amount), 0) as total FROM AddOnOrders WHERE status IN ('Paid', 'Active') AND substr(created_at, 1, 10) = ?").bind(todayYmd).first()
+  ]);
+
+  const [expiringRes, pendingRes, newMembersRes, activeMembers, walkInsRes] = await Promise.all([
+    c.env.DB.prepare(`
+      SELECT m.name, m.phone, p.name AS plan_name, ms.expiry_date
+      FROM Memberships ms JOIN Members m ON ms.member_id = m.id JOIN Plans p ON ms.plan_id = p.id
+      WHERE ms.status = 'Active' AND m.status = 'Active' AND ms.expiry_date >= ? AND ms.expiry_date <= ?
+      ORDER BY ms.expiry_date ASC
+    `).bind(todayYmd, addDaysYmd(todayYmd, 7)).all(),
+    c.env.DB.prepare(`
+      SELECT p.amount, p.provider_reference, p.created_at, m.name, m.phone
+      FROM Payments p JOIN Members m ON p.member_id = m.id
+      WHERE p.status = 'Pending' ORDER BY p.id DESC LIMIT 50
+    `).all(),
+    c.env.DB.prepare('SELECT COUNT(*) as count FROM Members WHERE substr(created_at, 1, 10) = ?').bind(todayYmd).first(),
+    c.env.DB.prepare("SELECT COUNT(*) as count FROM Members WHERE status = 'Active'").first(),
+    c.env.DB.prepare("SELECT kind, COUNT(*) as count, COALESCE(SUM(amount), 0) as total FROM WalkInVisits WHERE visit_date = ? GROUP BY kind").bind(todayYmd).all()
+  ]);
+
+  const walkIns = walkInsRes.results || [];
+  const trialsToday = walkIns.filter((r) => r.kind === 'FREE_TRIAL').reduce((sum, r) => sum + (r.count || 0), 0);
+  const dayPassesToday = walkIns.filter((r) => r.kind === 'DAY_PASS').reduce((sum, r) => sum + (r.count || 0), 0);
+  const dayPassRupees = walkIns.filter((r) => r.kind === 'DAY_PASS').reduce((sum, r) => sum + (r.total || 0), 0);
+
+  return c.json({
+    success: true,
+    date: todayYmd,
+    gymName: c.env.GYM_NAME || 'Samrat Fitness King',
+    activeMembers: activeMembers?.count || 0,
+    todayCheckins: todayCheckins?.count || 0,
+    newMembersToday: newMembersRes?.count || 0,
+    newNoShow: newNoShow?.count || 0,
+    followUpsDone: followUpsDone?.count || 0,
+    renewalsCollectedRupees: paiseToRupees(renewalsCollected?.total || 0),
+    addonSoldRupees: paiseToRupees(addonSold?.total || 0),
+    trialsToday,
+    dayPassesToday,
+    dayPassCollectedRupees: paiseToRupees(dayPassRupees),
+    expiringThisWeek: (expiringRes.results || []).map((r) => ({
+      name: r.name, phone: r.phone, plan_name: r.plan_name, expiry_date: r.expiry_date
+    })),
+    pendingPayments: (pendingRes.results || []).map((r) => ({
+      name: r.name, phone: r.phone, amount_rupees: paiseToRupees(r.amount), provider_reference: r.provider_reference, created_at: r.created_at
+    }))
+  });
+});
 
 // Fall through to Cloudflare Workers Static Assets (React/Vite SPA)
+app.all('/api/*', (c) => c.json({ success: false, error: 'API route not found.', code: 'NOT_FOUND' }, 404));
 app.get('*', async (c) => {
   if (c.env?.ASSETS) {
     return c.env.ASSETS.fetch(c.req.raw);
