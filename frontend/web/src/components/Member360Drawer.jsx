@@ -287,7 +287,11 @@ export default function Member360Drawer({ memberId, onClose, onRenewal, onFollow
     fetchMemberProfile(memberId)
       .then(res => {
         if (cancelled) return;
-        if (res.success) setProfile(res.data);
+        if (res.success) {
+          // accessScope lives at the top level of the API response; merge it
+          // into the profile object so the footer scope label can read it.
+          setProfile({ ...res.data, accessScope: res.accessScope });
+        }
         else setError(res.error || 'Failed to load profile');
       })
       .catch(err => {

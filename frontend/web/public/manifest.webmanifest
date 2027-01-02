@@ -1,12 +1,16 @@
 {
-  "name": "Samrat Fitness King",
+  "name": "Samrat Fitness King — Member App",
   "short_name": "Samrat FK",
-  "description": "Staff workspace and member portal for Samrat Fitness King.",
-  "start_url": "/",
+  "description": "Member check-in and self-registration for Samrat Fitness King.",
+  "start_url": "/member-checkin",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "portrait",
   "background_color": "#070b12",
   "theme_color": "#070b12",
   "icons": [
-    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

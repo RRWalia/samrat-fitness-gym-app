@@ -622,6 +622,15 @@ export default function OwnerDashboard({ onSwitchToMember, currentUser }) {
                           </td>
                           <td className="py-3.5 px-4 text-right">
                             <div className="flex items-center justify-end gap-1.5">
+                              <a
+                                href={`https://wa.me/${(r.member_phone || '').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(`Hi ${r.member_name}, your ${r.plan_name} membership at Samrat Fitness King expires ${r.days_to_expiry < 0 ? `Expired (${Math.abs(r.days_to_expiry)}d ago)` : `in ${r.days_to_expiry} day(s)`} (${r.expiry_date}). Renew today for ₹${Math.max(0, r.base_price - (r.discount || 0) - 200)} with your ₹200 loyalty discount!`)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold text-[11px] transition-colors"
+                                title="Open WhatsApp with a pre-filled renewal reminder"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" /> Remind
+                              </a>
                               <button
                                 onClick={() => setMember360Id(r.member_id)}
                                 className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/20 font-bold text-[11px] transition-colors"

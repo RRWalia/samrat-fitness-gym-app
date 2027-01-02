@@ -6,6 +6,18 @@
 
 import { gymToday, gymNowSql, addDaysYmd, diffDaysYmd } from '../lib/date.js';
 import { ROLES, isFullAccessRole } from '../lib/roles.js';
+import { paiseToRupees } from '../lib/money.js';
+
+// Money columns hold integral paise; profile rows report integral rupees.
+function rupeesIfPresent(row) {
+  if (!row || typeof row !== 'object') return row;
+  const out = { ...row };
+  if (out.amount !== undefined) out.amount = paiseToRupees(out.amount);
+  if (out.pay_amount !== undefined) out.pay_amount = paiseToRupees(out.pay_amount);
+  if (out.base_price !== undefined) out.base_price = paiseToRupees(out.base_price);
+  if (out.addon_price !== undefined) out.addon_price = paiseToRupees(out.addon_price);
+  return out;
+}
 
 function parseIstDate(dateStr) {
   // 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS' (gym-local IST timestamps)
@@ -207,7 +219,7 @@ export async function buildMemberProfile(env, user, memberId) {
       id: `renewal-${ro.id}`,
       kind: 'renewal',
       title: `Renewal: ${ro.plan_name}`,
-      amount: ro.amount,
+      amount: paiseToRupees(ro.amount),
       status: ro.status,
       date: ro.created_at,
       verified_time: ro.verified_time || ro.pay_created_at,
@@ -224,7 +236,7 @@ export async function buildMemberProfile(env, user, memberId) {
       id: `addon-${ao.id}`,
       kind: 'addon',
       title: ao.title,
-      amount: ao.amount,
+      amount: paiseToRupees(ao.amount),
       status: ao.status,
       date: ao.created_at,
       verified_time: null,
@@ -241,7 +253,7 @@ export async function buildMemberProfile(env, user, memberId) {
       id: `payment-${p.id}`,
       kind: 'payment',
       title: `Payment #${p.id}`,
-      amount: p.amount,
+      amount: paiseToRupees(p.amount),
       status: p.status,
       date: p.created_at,
       verified_time: p.verified_time,
@@ -273,7 +285,7 @@ export async function buildMemberProfile(env, user, memberId) {
       id: `addon-${ao.id}`,
       kind: 'addon',
       title: ao.title,
-      amount: ao.amount,
+      amount: paiseToRupees(ao.amount),
       status: ao.status,
       date: ao.created_at,
       meta: { type: ao.type, usage: ao.usage, max_usage: ao.max_usage }
@@ -431,8 +443,8 @@ export async function buildMemberProfile(env, user, memberId) {
         data: {
           member: memberRow,
           trainer,
-          membership: activeMembership ? { ...activeMembership, daysLeft, daysToExpiryLabel } : null,
-          memberships: allMemberships,
+          membership: activeMembership ? { ...rupeesIfPresent(activeMembership), daysLeft, daysToExpiryLabel } : null,
+          memberships: allMemberships.map(rupeesIfPresent),
           streak: {
             current: memberRow.current_streak || 0,
             best: memberRow.best_streak || 0,
@@ -451,9 +463,9 @@ export async function buildMemberProfile(env, user, memberId) {
             heatmap
           },
           payments: {
-            all: payments,
-            renewals: renewalOrders,
-            addOns: addOnOrders,
+            all: payments.map(rupeesIfPresent),
+            renewals: renewalOrders.map(rupeesIfPresent),
+            addOns: addOnOrders.map(rupeesIfPresent),
             timeline
           },
           noShow: {
@@ -476,7 +488,7 @@ export async function buildMemberProfile(env, user, memberId) {
         data: {
           member: memberRow,
           trainer,
-          membership: activeMembership ? { ...activeMembership, daysLeft, daysToExpiryLabel } : null,
+          membership: activeMembership ? { ...rupeesIfPresent(activeMembership), daysLeft, daysToExpiryLabel } : null,
           streak: {
             current: memberRow.current_streak || 0,
             best: memberRow.best_streak || 0,
@@ -494,8 +506,8 @@ export async function buildMemberProfile(env, user, memberId) {
             heatmap
           },
           payments: {
-            addOns: addOnOrders,
-            timeline
+            addOns: addOnOrders.map(rupeesIfPresent),
+            timeline: timeline.map((item) => ({ ...item, amount: paiseToRupees(item.amount) }))
           },
           noShow: {
             openCase,
@@ -516,7 +528,7 @@ export async function buildMemberProfile(env, user, memberId) {
       data: {
         member: memberRow,
         trainer,
-        membership: activeMembership ? { ...activeMembership, daysLeft, daysToExpiryLabel } : null,
+        membership: activeMembership ? { ...rupeesIfPresent(activeMembership), daysLeft, daysToExpiryLabel } : null,
         streak: {
           current: memberRow.current_streak || 0,
           best: memberRow.best_streak || 0,

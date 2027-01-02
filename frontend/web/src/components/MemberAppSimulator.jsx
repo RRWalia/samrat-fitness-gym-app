@@ -287,28 +287,32 @@ export default function MemberAppSimulator({ selectedMemberId, onMemberChange })
               </div>
             </div>
 
-            {/* Check-In Action Section */}
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 text-center space-y-3">
-              <span className="text-xs font-bold text-slate-200 block">
-                Gate QR Check-In
-              </span>
-              
-              <div className="w-24 h-24 mx-auto rounded-2xl bg-white p-2 shadow-lg flex items-center justify-center">
-                <QrCode className="w-20 h-20 text-slate-950" />
-              </div>
+              {/* Check-In Action Section */}
+              <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 text-center space-y-3">
+                <span className="text-xs font-bold text-slate-200 block">
+                  Gate QR Check-In (Simulated)
+                </span>
 
-              <div className="text-[10px] text-slate-400">
-                Rotating session: <span className="font-mono text-amber-400">{qrToken || 'SFK_VALID'}</span>
-              </div>
+                <div className="w-24 h-24 mx-auto rounded-2xl bg-white p-2 shadow-lg flex items-center justify-center">
+                  <QrCode className="w-20 h-20 text-slate-950" />
+                </div>
 
-              <button
-                onClick={handleScanCheckIn}
-                disabled={checkingIn}
-                className="w-full py-3 rounded-xl font-extrabold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <QrCode className="w-4 h-4" />
-                {checkingIn ? 'Scanning Gate...' : 'Scan & Check-In Now'}
-              </button>
+                <div className="text-[10px] text-slate-400">
+                  No camera here — this simulates the member's phone scan against the live API.
+                  Real members scan the kiosk QR and use{' '}
+                  <span className="font-mono text-amber-400">/member-checkin</span>.
+                  <br />
+                  Rotating session: <span className="font-mono text-amber-400">{qrToken || 'SFK_VALID'}</span>
+                </div>
+
+                <button
+                  onClick={handleScanCheckIn}
+                  disabled={checkingIn}
+                  className="w-full py-3 rounded-xl font-extrabold text-xs text-slate-950 bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 transition-all shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <QrCode className="w-4 h-4" />
+                  {checkingIn ? 'Scanning Gate...' : 'Simulate Scan & Check-In'}
+                </button>
 
               {/* Feedback messages */}
               {checkInResult && (

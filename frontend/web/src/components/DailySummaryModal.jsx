@@ -81,6 +81,17 @@ export default function DailySummaryModal({ onClose }) {
               </div>
             </div>
 
+            <div className="bg-slate-800/40 p-3.5 rounded-xl border border-slate-700/50 flex justify-between items-center text-xs">
+              <div>
+                <span className="text-slate-400 block">Walk-ins Today:</span>
+                <span className="text-base font-bold text-sky-400 font-mono">{data.walkInsToday ?? 0}</span>
+              </div>
+              <div className="text-right">
+                <span className="text-slate-400 block">Day Pass Collections:</span>
+                <span className="text-base font-bold text-emerald-400 font-mono">₹{data.dayPassCollected ?? 0}</span>
+              </div>
+            </div>
+
             {/* Bottom Actions */}
             <div className="flex gap-2 pt-2 border-t border-slate-800">
               <button
