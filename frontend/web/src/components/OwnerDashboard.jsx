@@ -182,168 +182,172 @@ export default function OwnerDashboard({ onSwitchToMember, currentUser }) {
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">Active Members</span>
-            <span className="p-2 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <Users className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-black text-white font-mono">{stats?.activeMembersCount || 0}</span>
-            <span className="text-[11px] text-slate-500">/ {stats?.totalMembersCount || 0} Total</span>
+            <span className="text-xs text-slate-400">/ {stats?.totalMembersCount || 0} Total</span>
           </div>
-          <div className="mt-1 text-[11px] text-emerald-400 font-medium flex items-center gap-1">
-            <span>● 100% database backed</span>
+          <div className="mt-1 text-xs text-slate-400 flex items-center gap-1.5">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+            <span>Database backed</span>
           </div>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">Today's Check-Ins</span>
-            <span className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <QrCode className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-black text-emerald-400 font-mono">{stats?.todayCheckinsCount || 0}</span>
-            <span className="text-[11px] text-slate-400">scans</span>
+            <span className="text-2xl font-black text-white font-mono">{stats?.todayCheckinsCount || 0}</span>
+            <span className="text-xs text-slate-400">scans</span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-400">
+          <div className="mt-1 text-xs text-slate-400">
             {stats?.sevenDayActiveCount || 0} active in last 7 days ({stats?.attendanceActivityRate || 0}%)
           </div>
         </div>
 
-        <div className="bg-slate-900/80 border border-red-500/20 p-4 rounded-2xl relative overflow-hidden">
+        <div className={`bg-slate-900/80 border p-4 rounded-2xl relative overflow-hidden ${(stats?.openNoShowCasesCount || 0) > 0 ? 'border-red-500/30' : 'border-slate-800'}`}>
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-red-400">Open Red-List (10d+)</span>
-            <span className="p-2 rounded-xl bg-red-500/10 text-red-400 border border-red-500/20 animate-pulse">
+            <span className="text-xs font-semibold text-slate-400">Open Red-List (10d+)</span>
+            <span className={`p-2 rounded-xl border ${(stats?.openNoShowCasesCount || 0) > 0 ? 'bg-red-500/10 text-red-400 border-red-500/20' : 'bg-slate-800/80 text-slate-300 border-slate-700/70'}`}>
               <AlertTriangle className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-black text-red-400 font-mono">{stats?.openNoShowCasesCount || 0}</span>
-            <span className="text-[11px] text-slate-400\">at risk</span>
+            <span className={`text-2xl font-black font-mono ${(stats?.openNoShowCasesCount || 0) > 0 ? 'text-red-400' : 'text-white'}`}>{stats?.openNoShowCasesCount || 0}</span>
+            <span className="text-xs text-slate-400">at risk</span>
           </div>
-          <div className="mt-1 text-[11px] text-amber-300 font-medium">
-            Recovery Rate: <span className="font-bold font-mono\">{stats?.recoveryRate || 0}%</span> (Target: &gt;50%)
+          <div className="mt-1 text-xs text-slate-400">
+            Recovery Rate: <span className="text-slate-200 font-semibold font-mono">{stats?.recoveryRate || 0}%</span> (Target: &gt;50%)
           </div>
         </div>
 
-        <div className="bg-slate-900/80 border border-amber-500/20 p-4 rounded-2xl relative overflow-hidden">
+        <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl relative overflow-hidden">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-amber-300">Renewals Due (7d)</span>
-            <span className="p-2 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            <span className="text-xs font-semibold text-slate-400">Renewals Due (7d)</span>
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <CreditCard className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-black text-amber-400 font-mono\">{stats?.renewalsDue7dCount || 0}</span>
-            <span className="text-[11px] text-slate-400">members</span>
+            <span className="text-2xl font-black text-white font-mono">{stats?.renewalsDue7dCount || 0}</span>
+            <span className="text-xs text-slate-400">members</span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            On-time rate: <span className="text-emerald-400 font-bold font-mono\">{stats?.onTimeRenewalRate || 85}%</span>
+          <div className="mt-1 text-xs text-slate-400">
+            On-time rate: <span className="text-slate-200 font-semibold font-mono">{stats?.onTimeRenewalRate ?? 0}%</span>
           </div>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">Renewal Revenue (Mo)</span>
-            <span className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <TrendingUp className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2">
-            <span className="text-2xl font-black text-white font-mono\">₹{stats?.renewalRevenueThisMonth || 0}</span>
+            <span className="text-2xl font-black text-white font-mono">₹{stats?.renewalRevenueThisMonth || 0}</span>
           </div>
-          <div className="mt-1 text-[11px] text-emerald-400 font-medium">
-            100% verified & receipted
+          <div className="mt-1 text-xs text-slate-400">
+            Verified &amp; receipted
           </div>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">Add-on Sales (Mo)</span>
-            <span className="p-2 rounded-xl bg-purple-500/10 text-purple-400 border border-purple-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <ShoppingBag className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2">
-            <span className="text-2xl font-black text-purple-300 font-mono\">₹{stats?.addonRevenueThisMonth || 0}</span>
+            <span className="text-2xl font-black text-white font-mono">₹{stats?.addonRevenueThisMonth || 0}</span>
           </div>
-          <div className="mt-1 text-[11px] text-slate-400">
-            Conversion: <span className="text-purple-300 font-bold font-mono\">{stats?.addonConversionRate || 0}%</span> (Target: &gt;20%)
+          <div className="mt-1 text-xs text-slate-400">
+            Conversion: <span className="text-slate-200 font-semibold font-mono">{stats?.addonConversionRate || 0}%</span> (Target: &gt;20%)
           </div>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">Recovered Members</span>
-            <span className="p-2 rounded-xl bg-teal-500/10 text-teal-400 border border-teal-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <RotateCcw className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-black text-teal-400 font-mono\">{stats?.returnedCasesCount || 0}</span>
-            <span className="text-[11px] text-slate-400">returned</span>
+            <span className="text-2xl font-black text-white font-mono">{stats?.returnedCasesCount || 0}</span>
+            <span className="text-xs text-slate-400">returned</span>
           </div>
-          <div className="mt-1 text-[11px] text-teal-300">
-            Saved from silent churn!
+          <div className="mt-1 text-xs text-slate-400">
+            Saved from silent churn
           </div>
         </div>
 
         <div className="bg-slate-900/80 border border-slate-800 p-4 rounded-2xl flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-400">System Integrity</span>
-            <span className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            <span className="p-2 rounded-xl bg-slate-800/80 text-slate-300 border border-slate-700/70">
               <CheckCircle2 className="w-4 h-4" />
             </span>
           </div>
           <div className="mt-2">
-            <span className="text-xs font-bold text-emerald-400">All Automations Active</span>
-            <p className="text-[10px] text-slate-400 mt-0.5">Idempotent Webhooks • Full Audit Log</p>
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+              All Automations Active
+            </span>
+            <p className="text-xs text-slate-400 mt-0.5">Full audit log enabled</p>
           </div>
           <button
             onClick={() => setShowSummaryModal(true)}
-            className="mt-2 text-[11px] text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1"
+            className="mt-2 text-xs text-amber-400 hover:text-amber-300 font-semibold flex items-center gap-1"
           >
-            View Daily Closing Report <ChevronRight className="w-3 h-3" />
+            View Daily Closing Report <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
       {/* Action Bar */}
       <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
             Quick Actions:
           </span>
           <button
             onClick={handleRunNoShowScan}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/30 text-xs font-semibold transition-all cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-all cursor-pointer"
           >
-            <Play className="w-3.5 h-3.5 text-red-400" />
+            <Play className="w-3.5 h-3.5 text-slate-400" />
             Run Daily No-Show Scan
           </button>
           <button
             onClick={handleRunRenewalScan}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/10 hover:bg-blue-500/20 text-blue-300 border border-blue-500/30 text-xs font-semibold transition-all cursor-pointer"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-all cursor-pointer"
           >
-            <Play className="w-3.5 h-3.5 text-blue-400" />
+            <Play className="w-3.5 h-3.5 text-slate-400" />
             Run Renewal Reminders
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowSummaryModal(true)}
             className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-colors cursor-pointer"
           >
-            <FileText className="w-3.5 h-3.5 text-amber-400" />
+            <FileText className="w-3.5 h-3.5 text-slate-400" />
             Daily Closing Summary
           </button>
           <button
             onClick={() => setShowImportModal(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-all cursor-pointer"
           >
-            <FileUp className="w-3.5 h-3.5 text-amber-400" />
+            <FileUp className="w-3.5 h-3.5 text-slate-400" />
             Bulk Import
           </button>
           <button
