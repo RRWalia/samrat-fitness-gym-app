@@ -248,3 +248,107 @@ html.theme-light .login-grid {
     linear-gradient(rgba(15, 23, 42, 0.055) 1px, transparent 1px),
     linear-gradient(90deg, rgba(15, 23, 42, 0.055) 1px, transparent 1px);
 }
+
+/* Light-mode accent text & border overrides.
+   Components use light pastel shades (200/300/400) built for dark backgrounds;
+   remap them to deep 700/800 shades in Light mode for WCAG AA+ contrast. */
+html.theme-light .text-amber-200,
+html.theme-light .text-amber-300 {
+  color: #92400e; /* amber-800 */
+}
+
+html.theme-light .text-amber-400,
+html.theme-light .text-yellow-400 {
+  color: #b45309; /* amber-700 */
+}
+
+html.theme-light .text-emerald-200,
+html.theme-light .text-emerald-300 {
+  color: #065f46; /* emerald-800 */
+}
+
+html.theme-light .text-emerald-400 {
+  color: #047857; /* emerald-700 */
+}
+
+html.theme-light .text-red-200,
+html.theme-light .text-red-300 {
+  color: #991b1b; /* red-800 */
+}
+
+html.theme-light .text-red-400 {
+  color: #b91c1c; /* red-700 */
+}
+
+html.theme-light .text-sky-200,
+html.theme-light .text-sky-300 {
+  color: #075985; /* sky-800 */
+}
+
+html.theme-light .text-blue-300,
+html.theme-light .text-blue-400 {
+  color: #1e40af; /* blue-800 */
+}
+
+html.theme-light .text-violet-300 {
+  color: #5b21b6; /* violet-800 */
+}
+
+html.theme-light .text-purple-300,
+html.theme-light .text-purple-400 {
+  color: #6b21a8; /* purple-800 */
+}
+
+html.theme-light .text-orange-300 {
+  color: #9a3412; /* orange-800 */
+}
+
+html.theme-light .text-orange-400 {
+  color: #c2410c; /* orange-700 */
+}
+
+/* Crisp hover accent states in Light mode */
+html.theme-light .hover\:text-amber-300:hover,
+html.theme-light .hover\:text-amber-400:hover {
+  color: #78350f; /* amber-900 */
+}
+
+html.theme-light .hover\:text-emerald-300:hover {
+  color: #064e3b; /* emerald-900 */
+}
+
+html.theme-light .hover\:text-red-300:hover {
+  color: #7f1d1d; /* red-900 */
+}
+
+/* Subtle tinted borders that remain visible on white/cream surfaces */
+html.theme-light .border-amber-400\/20,
+html.theme-light .border-amber-400\/30,
+html.theme-light .border-amber-500\/30 {
+  border-color: rgba(180, 83, 9, 0.35);
+}
+
+html.theme-light .border-emerald-400\/20,
+html.theme-light .border-emerald-500\/20,
+html.theme-light .border-emerald-500\/30 {
+  border-color: rgba(4, 120, 87, 0.35);
+}
+
+html.theme-light .border-red-400\/20,
+html.theme-light .border-red-500\/30 {
+  border-color: rgba(185, 28, 28, 0.35);
+}
+
+html.theme-light .border-sky-400\/20 {
+  border-color: rgba(7, 89, 133, 0.35);
+}
+
+html.theme-light .border-violet-400\/20 {
+  border-color: rgba(91, 33, 182, 0.35);
+}
+
+html.theme-light .bg-amber-400\/10,
+html.theme-light .bg-amber-500\/10 {
+  background-color: rgba(245, 158, 11, 0.14);
+}
+
